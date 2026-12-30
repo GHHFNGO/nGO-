@@ -5,7 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
-import { ensureSchema, getPool, isDatabaseConfigured } from './db.js';
+import { ensureSchema, getPool, isDatabaseConfigured, testConnection } from './db.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -191,6 +191,23 @@ function asyncHandler(fn: (req: Request, res: Response, next: NextFunction) => P
       }
     });
   };
+}
+
+function mapDbError(err: unknown, fallback: string): string {
+  const code = (err as { code?: string })?.code || '';
+  if (code === 'ECONNREFUSED' || code === 'ETIMEDOUT' || code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    return 'Cannot reach the MySQL database server. Verify DATABASE_URL (or DB_HOST and DB_PORT) on Hostinger.';
+  }
+  if (code === 'ER_ACCESS_DENIED_ERROR') {
+    return 'MySQL login failed. Check your database username and password in DATABASE_URL / environment variables.';
+  }
+  if (code === 'ER_BAD_DB_ERROR') {
+    return 'MySQL database was not found. Check the database name in DATABASE_URL / DB_NAME.';
+  }
+  if (code === 'ER_NO_SUCH_TABLE') {
+    return 'Database table is missing. Run the setup SQL in phpMyAdmin or restart the server.';
+  }
+  return fallback;
 }
 
 async function getDbReady(): Promise<Pool | null> {
@@ -393,7 +410,7 @@ async function startServer() {
     try {
       const pool = await getDbReady();
       if (!pool) {
-        res.status(503).json({ error: 'MySQL database is not connected yet. Configure DB_HOST, DB_USER, DB_PASSWORD, and DB_NAME on Hostinger.' });
+        res.status(503).json({ error: 'MySQL database is not connected yet. Set DATABASE_URL (or DB_HOST, DB_USER, DB_PASSWORD, and DB_NAME) on Hostinger.' });
         return;
       }
       const id = makeId('enq');
@@ -404,7 +421,7 @@ async function startServer() {
       res.status(201).json({ id, status: 'new' });
     } catch (err) {
       console.error('Create enquiry error:', err);
-      res.status(500).json({ error: 'Could not save enquiry.' });
+      res.status(500).json({ error: mapDbError(err, 'Could not save enquiry.') });
     }
   });
 
@@ -441,7 +458,7 @@ async function startServer() {
     try {
       const pool = await getDbReady();
       if (!pool) {
-        res.status(503).json({ error: 'MySQL database is not connected yet. Configure DB_HOST, DB_USER, DB_PASSWORD, and DB_NAME on Hostinger.' });
+        res.status(503).json({ error: 'MySQL database is not connected yet. Set DATABASE_URL (or DB_HOST, DB_USER, DB_PASSWORD, and DB_NAME) on Hostinger.' });
         return;
       }
       const id = makeId('vol');
@@ -452,7 +469,7 @@ async function startServer() {
       res.status(201).json({ id, status: 'new' });
     } catch (err) {
       console.error('Create volunteer error:', err);
-      res.status(500).json({ error: 'Could not save volunteer registration.' });
+      res.status(500).json({ error: mapDbError(err, 'Could not save volunteer registration.') });
     }
   });
 
@@ -494,7 +511,7 @@ async function startServer() {
     try {
       const pool = await getDbReady();
       if (!pool) {
-        res.status(503).json({ error: 'MySQL database is not connected yet. Configure DB_HOST, DB_USER, DB_PASSWORD, and DB_NAME on Hostinger.' });
+        res.status(503).json({ error: 'MySQL database is not connected yet. Set DATABASE_URL (or DB_HOST, DB_USER, DB_PASSWORD, and DB_NAME) on Hostinger.' });
         return;
       }
       const receiptNo = makeReceiptNo();
@@ -515,7 +532,7 @@ async function startServer() {
       });
     } catch (err) {
       console.error('Create donation error:', err);
-      res.status(500).json({ error: 'Could not save donation pledge.' });
+      res.status(500).json({ error: mapDbError(err, 'Could not save donation pledge.') });
     }
   });
 
@@ -552,7 +569,7 @@ async function startServer() {
       });
     } catch (err) {
       console.error('Receipt lookup error:', err);
-      res.status(500).json({ error: 'Could not look up receipt.' });
+      res.status(500).json({ error: mapDbError(err, 'Could not look up receipt.') });
     }
   });
 
@@ -681,7 +698,7 @@ async function startServer() {
     try {
       const pool = await getDbReady();
       if (!pool) {
-        res.status(503).json({ error: 'MySQL database is not connected yet. Configure DB_HOST, DB_USER, DB_PASSWORD, and DB_NAME on Hostinger.' });
+        res.status(503).json({ error: 'MySQL database is not connected yet. Set DATABASE_URL (or DB_HOST, DB_USER, DB_PASSWORD, and DB_NAME) on Hostinger.' });
         return;
       }
 
@@ -1065,9 +1082,10 @@ async function startServer() {
   }));
 
   // Frontend serving (Vite dev middleware vs production dist/)
-  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve(__dirname, 'dist'));
+  const distDir = path.resolve(__dirname, 'dist');
+  const isBundledEntry = Boolean(process.argv[1] && process.argv[1].endsWith('server.js'));
+  const isProd = (process.env.NODE_ENV === 'production' || isBundledEntry) && fs.existsSync(distDir);
   if (isProd) {
-    const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
     app.get('*', (req, res) => {
       if (req.path.startsWith('/api/')) {
@@ -1094,7 +1112,16 @@ async function startServer() {
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`GHHF server listening on http://localhost:${PORT}`);
     if (!isDatabaseConfigured()) {
-      console.log('MySQL not configured yet. Set DB_HOST, DB_USER, DB_PASSWORD, and DB_NAME to enable live database storage.');
+      console.log('MySQL not configured yet. Set DATABASE_URL (or DB_HOST, DB_USER, DB_PASSWORD, and DB_NAME) to enable live database storage.');
+    } else {
+      testConnection()
+        .then(async () => {
+          console.log('Connected to MySQL');
+          await ensureSchema();
+        })
+        .catch((err) => {
+          console.error('Connection error:', err);
+        });
     }
   });
 }

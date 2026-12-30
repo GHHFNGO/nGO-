@@ -36,7 +36,7 @@ interface ConfirmedSubmission {
 }
 
 export function DonatePage() {
-  const { upiQrDataUrl, logoDataUrl, showToast } = useSite();
+  const { upiQrDataUrl, logoDataUrl, showToast, dbConnected, publicLoaded } = useSite();
 
   const [donorName, setDonorName] = useState('');
   const [mobile, setMobile] = useState('');
@@ -265,6 +265,11 @@ export function DonatePage() {
                   onSubmit={handleSubmit}
                   className="bg-white border border-[#dfe6ee] rounded-[4px] p-6 sm:p-8 space-y-6"
                 >
+                  {publicLoaded && !dbConnected && (
+                    <div role="status" className="p-3.5 bg-amber-50 border border-amber-200 rounded-[4px] text-[13px] text-amber-900">
+                      MySQL database is not connected in this preview environment. Form submissions will save once deployed on Hostinger with <strong>DATABASE_URL</strong> configured.
+                    </div>
+                  )}
                   {/* Step 1: Amount */}
                   <div>
                     <label className="block text-[14px] font-bold text-black mb-3">

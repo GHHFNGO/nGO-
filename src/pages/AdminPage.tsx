@@ -631,13 +631,10 @@ export function AdminPage() {
               </div>
 
               <div className="bg-[#f8fafc] border border-[#dfe6ee] rounded-[4px] p-5 mb-6 text-[13px] text-[#374151] space-y-2">
-                <p className="font-semibold text-black">Required Hostinger environment variables:</p>
+                <p className="font-semibold text-black">Hostinger environment variables:</p>
                 <ul className="list-disc pl-5 space-y-1 font-mono text-[12px]">
-                  <li>DB_HOST</li>
-                  <li>DB_PORT=3306</li>
-                  <li>DB_USER</li>
-                  <li>DB_PASSWORD</li>
-                  <li>DB_NAME</li>
+                  <li>DATABASE_URL (recommended — provided directly by Hostinger MySQL)</li>
+                  <li>Or individually: DB_HOST, DB_PORT=3306, DB_USER, DB_PASSWORD, DB_NAME</li>
                   <li>ADMIN_EMAIL={effectiveAdminEmail}</li>
                   <li>ADMIN_PASSWORD (optional — or set it here on first login)</li>
                 </ul>

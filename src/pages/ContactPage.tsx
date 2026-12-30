@@ -6,7 +6,7 @@ import { api } from '../lib/api';
 import { GHHF_INFO, PHOTOS } from '../lib/siteData';
 
 export function ContactPage() {
-  const { showToast } = useSite();
+  const { showToast, dbConnected, publicLoaded } = useSite();
   const [name, setName] = useState('');
   const [mobile, setMobile] = useState('');
   const [email, setEmail] = useState('');
@@ -179,6 +179,11 @@ export function ContactPage() {
                 onSubmit={handleSubmit}
                 className="bg-white border border-[#dfe6ee] rounded-[4px] p-6 sm:p-10 space-y-5"
               >
+                {publicLoaded && !dbConnected && (
+                  <div role="status" className="p-3.5 bg-amber-50 border border-amber-200 rounded-[4px] text-[13px] text-amber-900">
+                    MySQL database is not connected in this preview environment. Form submissions will save once deployed on Hostinger with <strong>DATABASE_URL</strong> configured.
+                  </div>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label htmlFor="c-name" className="block text-[13px] font-medium text-black mb-1.5">

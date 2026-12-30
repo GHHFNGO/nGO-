@@ -17,7 +17,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const message = typeof data?.error === 'string' ? data.error : `Request failed (${res.status})`;
+    const message =
+      typeof data?.error === 'string'
+        ? data.error
+        : res.status === 404
+        ? 'Backend API not reachable (404). Make sure Hostinger is running this project as a Node.js/Express app with entry file server.js.'
+        : `Request failed (${res.status})`;
     const err = new Error(message) as Error & { status?: number };
     err.status = res.status;
     throw err;

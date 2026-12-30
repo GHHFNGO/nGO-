@@ -5,9 +5,9 @@ let schemaReady = false;
 
 export function isDatabaseConfigured() {
   return Boolean(
-    process.env.DATABASE_URL ||
-      process.env.MYSQL_URL ||
-      (process.env.DB_HOST && process.env.DB_USER && process.env.DB_NAME)
+    process.env.DATABASE_URL?.trim() ||
+      process.env.MYSQL_URL?.trim() ||
+      (process.env.DB_HOST?.trim() && process.env.DB_USER?.trim() && process.env.DB_NAME?.trim())
   );
 }
 
@@ -16,7 +16,7 @@ export function getPool() {
     return null;
   }
   if (!pool) {
-    const uri = process.env.DATABASE_URL || process.env.MYSQL_URL;
+    const uri = (process.env.DATABASE_URL || process.env.MYSQL_URL || '').trim();
     if (uri) {
       pool = mysql.createPool({
         uri,
@@ -186,8 +186,16 @@ export async function ensureSchema() {
   }
 }
 
+export async function testConnection() {
+  const dbPool = getPool();
+  if (!dbPool) return false;
+  await dbPool.query('SELECT 1');
+  return true;
+}
+
 export default {
   isDatabaseConfigured,
   getPool,
   ensureSchema,
+  testConnection,
 };
