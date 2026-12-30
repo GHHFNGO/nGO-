@@ -1,61 +1,44 @@
-import { ChangeEvent, FormEvent, useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  sendEmailVerification,
-  signInWithEmailAndPassword,
-  signOut,
-} from 'firebase/auth';
-import {
-  collection,
-  deleteDoc,
-  doc,
-  getDocs,
-  limit,
-  orderBy,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  writeBatch,
-} from 'firebase/firestore';
-import {
-  Download,
+  LayoutDashboard,
+  Mail,
+  Users,
+  HeartHandshake,
+  Newspaper,
+  Image as ImageIcon,
+  FolderKanban,
+  FileEdit,
+  Settings,
+  LogOut,
+  Lock,
   Eye,
   EyeOff,
-  FileImage,
-  Globe,
-  HandHeart,
-  ImagePlus,
-  LayoutDashboard,
-  LogOut,
-  MessageSquare,
-  Newspaper,
+  Download,
+  Trash2,
   Plus,
   RefreshCw,
-  ShieldCheck,
-  Trash2,
   Upload,
-  Users,
+  CheckCircle2,
+  AlertTriangle,
+  Database,
+  FileText,
+  Award,
 } from 'lucide-react';
-import { PageShell } from '../components/PageShell';
-import { GhhfLogo, UpiQrDisplay } from '../components/BrandMark';
+import { InnerPageBanner, PageShell } from '../components/PageShell';
 import { useSite } from '../context/SiteContext';
-import {
-  ADMIN_PRIMARY_EMAIL,
-  auth,
-  db,
-  handleFirestoreError,
-  OperationType,
-} from '../lib/firebase';
-import { downloadSampleCertificatePdf, downloadSampleReceiptPdf } from '../lib/pdf';
+import { ADMIN_PRIMARY_EMAIL, api } from '../lib/api';
 import {
   DEFAULT_NEWS,
   DEFAULT_PROJECTS,
   GHHF_INFO,
+  PHOTOS,
   extractYouTubeId,
   formatINR,
+  safeExternalHref,
 } from '../lib/siteData';
+import { downloadSampleCertificatePdf, downloadSampleReceiptPdf } from '../lib/pdf';
 
-type AdminTab =
+type TabKey =
   | 'overview'
   | 'enquiries'
   | 'volunteers'
@@ -104,80 +87,94 @@ interface DonationRow {
   dateLabel: string;
 }
 
-function formatFirestoreDate(val: unknown): string {
-  const ts = val as { toDate?: () => Date } | undefined;
-  if (ts && typeof ts.toDate === 'function') {
-    return ts.toDate().toLocaleDateString('en-IN', {
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-    });
+function escapeCsvCell(val: unknown): string {
+  let str = String(val ?? '');
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
   }
-  return 'Recent';
+  return `"${str.replace(/"/g, '""')}"`;
 }
 
-function downloadCsv(filename: string, headers: string[], rows: (string | number)[][]) {
-  const escape = (v: string | number) => {
-    const s = String(v ?? '');
-    return `"${s.replace(/"/g, '""')}"`;
-  };
-  const csv = [headers.map(escape).join(','), ...rows.map((r) => r.map(escape).join(','))].join('\n');
-  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+function exportCsv(filename: string, headers: string[], rows: unknown[][]) {
+  const lines = [
+    headers.map(escapeCsvCell).join(','),
+    ...rows.map((row) => row.map(escapeCsvCell).join(',')),
+  ];
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
   a.download = filename;
+  document.body.appendChild(a);
   a.click();
+  document.body.removeChild(a);
   URL.revokeObjectURL(url);
 }
 
-async function compressImageToDataUrl(
+async function compressImageFile(
   file: File,
-  maxDim = 420
-): Promise<{ dataUrl: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' }> {
-  const bitmap = await new Promise<HTMLImageElement>((resolve, reject) => {
+  maxDim: number,
+  preferredMime: 'image/png' | 'image/webp' | 'image/jpeg' = 'image/webp'
+): Promise<{ mimeType: string; dataUrl: string }> {
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = reject;
-      img.src = String(reader.result);
-    };
-    reader.onerror = reject;
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Failed to read image file.'));
     reader.readAsDataURL(file);
   });
 
-  const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-  const width = Math.max(1, Math.round(bitmap.width * scale));
-  const height = Math.max(1, Math.round(bitmap.height * scale));
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('Unsupported image format.'));
+    el.src = rawDataUrl;
+  });
+
+  let { width, height } = img;
+  if (width > maxDim || height > maxDim) {
+    const ratio = Math.min(maxDim / width, maxDim / height);
+    width = Math.max(1, Math.round(width * ratio));
+    height = Math.max(1, Math.round(height * ratio));
+  }
+
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('Canvas unavailable');
-  ctx.drawImage(bitmap, 0, 0, width, height);
+  if (!ctx) throw new Error('Canvas unavailable.');
+  ctx.drawImage(img, 0, 0, width, height);
 
-  // Prefer PNG for logo/QR sharpness; fallback to JPEG/WebP if exceeding Firestore budget
-  const pngUrl = canvas.toDataURL('image/png');
-  if (pngUrl.length <= 240000) {
-    return { dataUrl: pngUrl, mimeType: 'image/png' };
+  const mimeCandidates: ('image/webp' | 'image/jpeg' | 'image/png')[] =
+    preferredMime === 'image/png'
+      ? ['image/png', 'image/webp', 'image/jpeg']
+      : ['image/webp', 'image/jpeg', 'image/png'];
+
+  for (const mime of mimeCandidates) {
+    const quality = mime === 'image/png' ? undefined : 0.86;
+    const dataUrl = canvas.toDataURL(mime, quality);
+    if (dataUrl.length <= 240000 && dataUrl.startsWith(`data:${mime};base64,`)) {
+      return { mimeType: mime, dataUrl };
+    }
   }
-  const webpUrl = canvas.toDataURL('image/webp', 0.85);
-  if (webpUrl.length <= 240000) {
-    return { dataUrl: webpUrl, mimeType: 'image/webp' };
+
+  const fallback = canvas.toDataURL('image/jpeg', 0.65);
+  if (fallback.length > 250000) {
+    throw new Error('Image is still too large after compression. Please choose a smaller file.');
   }
-  const jpgUrl = canvas.toDataURL('image/jpeg', 0.8);
-  if (jpgUrl.length <= 240000) {
-    return { dataUrl: jpgUrl, mimeType: 'image/jpeg' };
-  }
-  throw new Error('Image is still too large after compression. Please choose a smaller PNG/JPG.');
+  return { mimeType: 'image/jpeg', dataUrl: fallback };
 }
 
-function AdminWorkspace() {
+const EDITABLE_PAGE_SLUGS = ['home', 'about', 'causes', 'transparency', 'contact'] as const;
+
+export function AdminPage() {
   const {
-    user,
+    dbConfigured,
+    dbConnected,
     authReady,
     isAdmin,
+    adminEmail,
+    needsAdminSetup,
+    refreshAdminStatus,
     settings,
     logoDataUrl,
     upiQrDataUrl,
@@ -189,25 +186,28 @@ function AdminWorkspace() {
     showToast,
   } = useSite();
 
-  const [tab, setTab] = useState<AdminTab>('overview');
-  const [signingIn, setSigningIn] = useState(false);
-  const [loginEmail, setLoginEmail] = useState('');
-  const [loginPassword, setLoginPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [loginError, setLoginError] = useState('');
-  const [sendingVerification, setSendingVerification] = useState(false);
-  const [loadingAdminData, setLoadingAdminData] = useState(false);
+  const effectiveAdminEmail = (adminEmail || ADMIN_PRIMARY_EMAIL).toLowerCase();
 
+  const [activeTab, setActiveTab] = useState<TabKey>('overview');
+  const [loginEmail, setLoginEmail] = useState(effectiveAdminEmail);
+  const [loginPassword, setLoginPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState('');
+
+  const [recordsLoading, setRecordsLoading] = useState(false);
   const [enquiries, setEnquiries] = useState<EnquiryRow[]>([]);
   const [volunteers, setVolunteers] = useState<VolunteerRow[]>([]);
   const [donations, setDonations] = useState<DonationRow[]>([]);
-  const [searchTerm, setSearchTerm] = useState('');
+  const [pendingDelete, setPendingDelete] = useState<{ type: string; id: string } | null>(null);
 
   // News form
   const [newsTitle, setNewsTitle] = useState('');
   const [newsDate, setNewsDate] = useState('');
-  const [newsCategory, setNewsCategory] = useState<'news' | 'event' | 'update'>('news');
+  const [newsCategory, setNewsCategory] = useState<'news' | 'event' | 'update'>('update');
   const [newsSummary, setNewsSummary] = useState('');
+  const [newsSaving, setNewsSaving] = useState(false);
 
   // Gallery form
   const [galTitle, setGalTitle] = useState('');
@@ -215,356 +215,245 @@ function AdminWorkspace() {
   const [galCategory, setGalCategory] = useState('Community');
   const [galUrl, setGalUrl] = useState('');
   const [galCaption, setGalCaption] = useState('');
+  const [galSaving, setGalSaving] = useState(false);
 
-  // Project form
+  // Projects editor
   const [projSlug, setProjSlug] = useState('');
   const [projTitle, setProjTitle] = useState('');
   const [projSummary, setProjSummary] = useState('');
   const [projDesc, setProjDesc] = useState('');
   const [projLocation, setProjLocation] = useState('');
-  const [projYear, setProjYear] = useState('');
-  const [projOrder, setProjOrder] = useState(1);
+  const [projLaunchYear, setProjLaunchYear] = useState('');
   const [projImageUrl, setProjImageUrl] = useState('');
-  const [projFeatured, setProjFeatured] = useState(true);
+  const [projOrder, setProjOrder] = useState('1');
+  const [projFeatured, setProjFeatured] = useState(false);
+  const [projSaving, setProjSaving] = useState(false);
 
-  // Page Content form
-  const [pageSlug, setPageSlug] = useState<'about' | 'causes' | 'transparency' | 'contact' | 'home'>('about');
+  // Page content editor
+  const [pageSlug, setPageSlug] = useState<(typeof EDITABLE_PAGE_SLUGS)[number]>('home');
   const [pageHeading, setPageHeading] = useState('');
   const [pageSubheading, setPageSubheading] = useState('');
   const [pageBody, setPageBody] = useState('');
+  const [pageSaving, setPageSaving] = useState(false);
 
-  // Settings / Counters form
-  const [counterLives, setCounterLives] = useState(settings.livesTouched);
-  const [counterFamilies, setCounterFamilies] = useState(settings.familiesSupported);
-  const [counterVols, setCounterVols] = useState(settings.volunteersConnected);
-  const [counterInit, setCounterInit] = useState(settings.socialInitiatives);
-  const [ytVideoInput, setYtVideoInput] = useState(settings.youtubeVideoId);
+  // Settings / counters
+  const [livesTouched, setLivesTouched] = useState(settings.livesTouched);
+  const [familiesSupported, setFamiliesSupported] = useState(settings.familiesSupported);
+  const [volunteersConnected, setVolunteersConnected] = useState(settings.volunteersConnected);
+  const [socialInitiatives, setSocialInitiatives] = useState(settings.socialInitiatives);
+  const [youtubeInput, setYoutubeInput] = useState(settings.youtubeVideoId);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [uploadingKey, setUploadingKey] = useState<'logo' | 'upi_qr' | null>(null);
+
+  const logoInputRef = useRef<HTMLInputElement | null>(null);
+  const qrInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    setCounterLives(settings.livesTouched);
-    setCounterFamilies(settings.familiesSupported);
-    setCounterVols(settings.volunteersConnected);
-    setCounterInit(settings.socialInitiatives);
-    setYtVideoInput(settings.youtubeVideoId);
+    setLoginEmail(effectiveAdminEmail);
+  }, [effectiveAdminEmail]);
+
+  useEffect(() => {
+    setLivesTouched(settings.livesTouched);
+    setFamiliesSupported(settings.familiesSupported);
+    setVolunteersConnected(settings.volunteersConnected);
+    setSocialInitiatives(settings.socialInitiatives);
+    setYoutubeInput(settings.youtubeVideoId);
   }, [settings]);
 
   useEffect(() => {
-    const existingPage = pageContent[pageSlug];
-    setPageHeading(existingPage?.heading || '');
-    setPageSubheading(existingPage?.subheading || '');
-    setPageBody(existingPage?.body || '');
+    const existing = pageContent[pageSlug];
+    setPageHeading(existing?.heading || '');
+    setPageSubheading(existing?.subheading || '');
+    setPageBody(existing?.body || '');
   }, [pageSlug, pageContent]);
 
   const loadAdminRecords = useCallback(async () => {
     if (!isAdmin) return;
-    setLoadingAdminData(true);
+    setRecordsLoading(true);
     try {
-      const [enqSnap, volSnap, donSnap] = await Promise.all([
-        getDocs(query(collection(db, 'enquiries'), orderBy('createdAt', 'desc'), limit(100))),
-        getDocs(query(collection(db, 'volunteers'), orderBy('createdAt', 'desc'), limit(100))),
-        getDocs(query(collection(db, 'donations'), orderBy('createdAt', 'desc'), limit(100))),
-      ]);
-
-      setEnquiries(
-        enqSnap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            name: String(data.name || ''),
-            mobile: String(data.mobile || ''),
-            email: String(data.email || ''),
-            subject: String(data.subject || ''),
-            message: String(data.message || ''),
-            status:
-              data.status === 'contacted' || data.status === 'resolved' ? data.status : 'new',
-            dateLabel: formatFirestoreDate(data.createdAt),
-          };
-        })
-      );
-
-      setVolunteers(
-        volSnap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            name: String(data.name || ''),
-            mobile: String(data.mobile || ''),
-            email: String(data.email || ''),
-            city: String(data.city || ''),
-            profession: String(data.profession || ''),
-            interest: String(data.interest || ''),
-            status:
-              data.status === 'contacted' || data.status === 'active' || data.status === 'archived'
-                ? data.status
-                : 'new',
-            dateLabel: formatFirestoreDate(data.createdAt),
-          };
-        })
-      );
-
-      setDonations(
-        donSnap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            receiptNo: String(data.receiptNo || d.id),
-            donorName: String(data.donorName || ''),
-            mobile: String(data.mobile || ''),
-            email: String(data.email || ''),
-            amount: Number(data.amount || 0),
-            purpose: String(data.purpose || ''),
-            paymentMethod: String(data.paymentMethod || ''),
-            utrReference: String(data.utrReference || ''),
-            status:
-              data.status === 'verified' || data.status === 'rejected'
-                ? data.status
-                : 'pending_verification',
-            isSample: Boolean(data.isSample),
-            dateLabel: formatFirestoreDate(data.createdAt),
-          };
-        })
-      );
+      const data = await api.getAdminRecords();
+      setEnquiries(data.enquiries);
+      setVolunteers(data.volunteers);
+      setDonations(data.donations);
     } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'admin-records');
+      const message = err instanceof Error ? err.message : 'Could not load records.';
+      showToast(message, 'error');
     } finally {
-      setLoadingAdminData(false);
+      setRecordsLoading(false);
     }
-  }, [isAdmin]);
+  }, [isAdmin, showToast]);
 
   useEffect(() => {
-    if (authReady && isAdmin) {
+    if (isAdmin) {
       loadAdminRecords();
     }
-  }, [authReady, isAdmin, loadAdminRecords]);
+  }, [isAdmin, loadAdminRecords]);
 
-  const handleSignIn = async (e: FormEvent) => {
+  const stats = useMemo(() => {
+    const verifiedTotal = donations
+      .filter((d) => d.status === 'verified')
+      .reduce((sum, d) => sum + d.amount, 0);
+    const pendingCount = donations.filter((d) => d.status === 'pending_verification').length;
+    return { verifiedTotal, pendingCount };
+  }, [donations]);
+
+  async function handleRetryConnection() {
+    setAuthError('');
+    await Promise.all([refreshAdminStatus(), refreshPublicData()]);
+  }
+
+  async function handleSetupSubmit(e: React.FormEvent) {
     e.preventDefault();
-    setLoginError('');
-    const normalizedEmail = loginEmail.trim().toLowerCase();
+    setAuthError('');
+    if (loginPassword.length < 8) {
+      setAuthError('Password must be at least 8 characters long.');
+      return;
+    }
+    if (loginPassword !== confirmPassword) {
+      setAuthError('Passwords do not match.');
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      await api.setupAdminPassword(effectiveAdminEmail, loginPassword);
+      setLoginPassword('');
+      setConfirmPassword('');
+      await refreshAdminStatus();
+      showToast('Admin password configured and signed in.');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Setup failed.');
+    } finally {
+      setAuthBusy(false);
+    }
+  }
 
-    if (normalizedEmail !== ADMIN_PRIMARY_EMAIL.toLowerCase()) {
-      setLoginError(
-        `Access denied. This Admin Panel is currently locked to ${ADMIN_PRIMARY_EMAIL}.`
-      );
+  async function handleLoginSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError('');
+    if (loginEmail.trim().toLowerCase() !== effectiveAdminEmail) {
+      setAuthError(`Access denied. Only ${effectiveAdminEmail} can sign in.`);
       return;
     }
     if (!loginPassword) {
-      setLoginError('Please enter your admin password.');
+      setAuthError('Please enter your admin password.');
       return;
     }
-
-    setSigningIn(true);
+    setAuthBusy(true);
     try {
-      const cred = await signInWithEmailAndPassword(auth, normalizedEmail, loginPassword);
+      await api.loginAdmin(loginEmail.trim().toLowerCase(), loginPassword);
       setLoginPassword('');
-      await cred.user.reload();
-      if (!cred.user.emailVerified) {
-        setLoginError(
-          'Password accepted, but your admin email is not verified yet in Firebase. Click "Send Verification Email" below, open the link in your inbox (check Spam too), then click "I Have Verified — Refresh".'
-        );
-      } else {
-        await cred.user.getIdToken(true);
-      }
+      await refreshAdminStatus();
+      showToast('Signed in to GHHF Admin Panel.');
     } catch (err) {
-      const code = (err as { code?: string })?.code || 'unknown';
-      if (code === 'auth/operation-not-allowed') {
-        setLoginError(
-          'Email/Password sign-in is still disabled in Firebase Console (auth/operation-not-allowed). Open Firebase Console → Authentication → Sign-in method → Email/Password → Enable & Save.'
-        );
-      } else if (
-        code === 'auth/invalid-credential' ||
-        code === 'auth/wrong-password' ||
-        code === 'auth/user-not-found'
-      ) {
-        setLoginError(
-          `Invalid admin ID or password (${code}). Confirm the user ${ADMIN_PRIMARY_EMAIL} exists under Firebase Console → Authentication → Users and re-enter the exact password.`
-        );
-      } else if (code === 'auth/too-many-requests') {
-        setLoginError(`Too many attempts (${code}). Please wait a minute and try again.`);
-      } else {
-        setLoginError(`Sign-in failed (${code}). Please check your Firebase Auth settings.`);
-      }
+      setAuthError(err instanceof Error ? err.message : 'Invalid email or password.');
     } finally {
-      setSigningIn(false);
+      setAuthBusy(false);
     }
-  };
+  }
 
-  const handleSendVerification = async () => {
-    if (!auth.currentUser) return;
-    setSendingVerification(true);
-    setLoginError('');
+  async function handleLogout() {
     try {
-      await sendEmailVerification(auth.currentUser);
-      showToast('Verification email sent. Check your inbox and spam folder.');
+      await api.logoutAdmin();
+      setEnquiries([]);
+      setVolunteers([]);
+      setDonations([]);
+      await refreshAdminStatus();
+      showToast('Signed out.');
+    } catch {
+      showToast('Could not sign out cleanly.', 'error');
+    }
+  }
+
+  async function handleStatusUpdate(
+    kind: 'enquiry' | 'volunteer' | 'donation',
+    id: string,
+    status: string
+  ) {
+    try {
+      if (kind === 'enquiry') await api.updateEnquiryStatus(id, status);
+      if (kind === 'volunteer') await api.updateVolunteerStatus(id, status);
+      if (kind === 'donation') await api.updateDonationStatus(id, status);
+      showToast('Status updated.');
+      await loadAdminRecords();
     } catch (err) {
-      const code = (err as { code?: string })?.code || 'unknown';
-      setLoginError(`Could not send verification email (${code}).`);
-      showToast('Could not send verification email right now.', 'error');
-    } finally {
-      setSendingVerification(false);
+      showToast(err instanceof Error ? err.message : 'Update failed.', 'error');
     }
-  };
+  }
 
-  const handleRefreshVerification = async () => {
-    if (!auth.currentUser) return;
-    setLoginError('');
+  async function handleConfirmDelete(kind: string, id: string) {
     try {
-      await auth.currentUser.reload();
-      await auth.currentUser.getIdToken(true);
-      if (auth.currentUser.emailVerified) {
-        window.location.reload();
-      } else {
-        setLoginError('Email is still marked unverified in Firebase. Please click the verification link in your inbox (or spam folder) first.');
+      if (kind === 'enquiry') {
+        await api.deleteEnquiry(id);
+        setEnquiries((prev) => prev.filter((item) => item.id !== id));
+      } else if (kind === 'volunteer') {
+        await api.deleteVolunteer(id);
+        setVolunteers((prev) => prev.filter((item) => item.id !== id));
+      } else if (kind === 'donation') {
+        await api.deleteDonation(id);
+        setDonations((prev) => prev.filter((item) => item.id !== id));
+      } else if (kind === 'news') {
+        await api.deleteNews(id);
+        await refreshPublicData();
+      } else if (kind === 'gallery') {
+        await api.deleteGallery(id);
+        await refreshPublicData();
       }
+      setPendingDelete(null);
+      showToast('Record deleted.');
     } catch (err) {
-      const code = (err as { code?: string })?.code || 'unknown';
-      setLoginError(`Could not refresh verification status (${code}).`);
+      showToast(err instanceof Error ? err.message : 'Delete failed.', 'error');
     }
-  };
+  }
 
-  const handleSignOut = async () => {
-    await signOut(auth);
-    setEnquiries([]);
-    setVolunteers([]);
-    setDonations([]);
-    showToast('Signed out of Admin Portal.');
-  };
-
-  const updateEnquiryStatus = async (id: string, status: EnquiryRow['status']) => {
-    try {
-      await updateDoc(doc(db, 'enquiries', id), { status });
-      setEnquiries((prev) => prev.map((r) => (r.id === id ? { ...r, status } : r)));
-      showToast('Enquiry status updated.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `enquiries/${id}`);
-    }
-  };
-
-  const deleteEnquiry = async (id: string) => {
-    try {
-      await deleteDoc(doc(db, 'enquiries', id));
-      setEnquiries((prev) => prev.filter((r) => r.id !== id));
-      showToast('Enquiry deleted.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `enquiries/${id}`);
-    }
-  };
-
-  const updateVolunteerStatus = async (id: string, status: VolunteerRow['status']) => {
-    try {
-      await updateDoc(doc(db, 'volunteers', id), { status });
-      setVolunteers((prev) => prev.map((r) => (r.id === id ? { ...r, status } : r)));
-      showToast('Volunteer status updated.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `volunteers/${id}`);
-    }
-  };
-
-  const deleteVolunteer = async (id: string) => {
-    try {
-      await deleteDoc(doc(db, 'volunteers', id));
-      setVolunteers((prev) => prev.filter((r) => r.id !== id));
-      showToast('Volunteer record deleted.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `volunteers/${id}`);
-    }
-  };
-
-  const updateDonationStatus = async (row: DonationRow, status: DonationRow['status']) => {
-    try {
-      const batch = writeBatch(db);
-      const isSample = status !== 'verified';
-      batch.update(doc(db, 'donations', row.id), { status, isSample });
-      batch.update(doc(db, 'receiptLookups', row.receiptNo), { status, isSample });
-      await batch.commit();
-      setDonations((prev) =>
-        prev.map((d) => (d.id === row.id ? { ...d, status, isSample } : d))
-      );
-      showToast(`Donation marked ${status.replace('_', ' ')}.`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `donations/${row.id}`);
-    }
-  };
-
-  const deleteDonation = async (row: DonationRow) => {
-    try {
-      const batch = writeBatch(db);
-      batch.delete(doc(db, 'donations', row.id));
-      batch.delete(doc(db, 'receiptLookups', row.receiptNo));
-      await batch.commit();
-      setDonations((prev) => prev.filter((d) => d.id !== row.id));
-      showToast('Donation record removed.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `donations/${row.id}`);
-    }
-  };
-
-  const handleAddNews = async (e: FormEvent) => {
+  async function handleAddNews(e: React.FormEvent) {
     e.preventDefault();
-    const id = `news-${Date.now()}`;
+    if (!newsTitle.trim()) return;
+    setNewsSaving(true);
     try {
-      await setDoc(doc(db, 'news', id), {
-        title: newsTitle.trim().slice(0, 180),
-        date: (newsDate.trim() || 'Update').slice(0, 32),
+      await api.addNews({
+        title: newsTitle.trim(),
+        date: newsDate.trim() || 'Update',
         category: newsCategory,
-        summary: newsSummary.trim().slice(0, 600),
-        isPublished: true,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        summary: newsSummary.trim(),
       });
       setNewsTitle('');
       setNewsDate('');
       setNewsSummary('');
       await refreshPublicData();
-      showToast('News item published to ticker and Gallery.');
+      showToast('News headline published.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `news/${id}`);
+      showToast(err instanceof Error ? err.message : 'Could not publish news.', 'error');
+    } finally {
+      setNewsSaving(false);
     }
-  };
+  }
 
-  const handleDeleteNews = async (id: string) => {
+  async function handleSeedNews() {
     try {
-      await deleteDoc(doc(db, 'news', id));
+      await api.seedNews(DEFAULT_NEWS);
       await refreshPublicData();
-      showToast('News item deleted.');
+      showToast('Default news items saved to MySQL.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `news/${id}`);
+      showToast(err instanceof Error ? err.message : 'Seed failed.', 'error');
     }
-  };
+  }
 
-  const handleSeedDefaultNews = async () => {
-    try {
-      const batch = writeBatch(db);
-      DEFAULT_NEWS.forEach((n) => {
-        batch.set(doc(db, 'news', n.id), {
-          title: n.title,
-          date: n.date,
-          category: n.category,
-          summary: n.summary || '',
-          isPublished: true,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      });
-      await batch.commit();
-      await refreshPublicData();
-      showToast('Default news items saved to Firestore.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'news');
-    }
-  };
-
-  const handleAddGallery = async (e: FormEvent) => {
+  async function handleAddGallery(e: React.FormEvent) {
     e.preventDefault();
-    const id = `gal-${Date.now()}`;
+    const rawUrl = galUrl.trim();
+    if (!galTitle.trim() || !rawUrl) {
+      showToast('Please provide a title and valid URL or YouTube ID.', 'error');
+      return;
+    }
+    const finalUrl = galType === 'video' ? extractYouTubeId(rawUrl) || rawUrl : rawUrl;
+    setGalSaving(true);
     try {
-      await setDoc(doc(db, 'gallery', id), {
-        title: galTitle.trim().slice(0, 140),
+      await api.addGallery({
+        title: galTitle.trim(),
         mediaType: galType,
-        category: galCategory.trim().slice(0, 60) || 'Community',
-        mediaUrl: galUrl.trim().slice(0, 2000),
-        caption: galCaption.trim().slice(0, 500),
-        createdAt: serverTimestamp(),
+        category: galCategory.trim() || 'Community',
+        mediaUrl: finalUrl,
+        caption: galCaption.trim(),
       });
       setGalTitle('');
       setGalUrl('');
@@ -572,1228 +461,1429 @@ function AdminWorkspace() {
       await refreshPublicData();
       showToast('Gallery item added.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `gallery/${id}`);
+      showToast(err instanceof Error ? err.message : 'Could not add gallery item.', 'error');
+    } finally {
+      setGalSaving(false);
     }
-  };
+  }
 
-  const handleDeleteGallery = async (id: string) => {
-    try {
-      await deleteDoc(doc(db, 'gallery', id));
-      await refreshPublicData();
-      showToast('Gallery item removed.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `gallery/${id}`);
-    }
-  };
+  function loadProjectIntoForm(p: (typeof projects)[number]) {
+    setProjSlug(p.slug);
+    setProjTitle(p.title);
+    setProjSummary(p.summary);
+    setProjDesc(p.description || '');
+    setProjLocation(p.location || '');
+    setProjLaunchYear(p.launchYear || '');
+    setProjImageUrl(p.imageUrl || '');
+    setProjOrder(String(p.order || 1));
+    setProjFeatured(Boolean(p.featured));
+  }
 
-  const handleSaveProject = async (e: FormEvent) => {
+  async function handleSaveProject(e: React.FormEvent) {
     e.preventDefault();
-    const cleanSlug = projSlug
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9-]+/g, '-')
-      .replace(/^-|-$/g, '');
-    if (!cleanSlug) {
-      showToast('Please enter a valid slug (letters, numbers, hyphens).', 'error');
+    const slug = projSlug.trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+    if (!slug || !projTitle.trim() || !projSummary.trim()) {
+      showToast('Slug, title, and summary are required.', 'error');
       return;
     }
+    setProjSaving(true);
     try {
-      await setDoc(doc(db, 'projects', cleanSlug), {
-        slug: cleanSlug,
-        title: projTitle.trim().slice(0, 140),
-        summary: projSummary.trim().slice(0, 400),
-        description: projDesc.trim().slice(0, 2500),
-        location: projLocation.trim().slice(0, 160),
-        launchYear: projYear.trim().slice(0, 20),
-        featured: projFeatured,
+      await api.saveProject(slug, {
+        title: projTitle.trim(),
+        summary: projSummary.trim(),
+        description: projDesc.trim(),
+        location: projLocation.trim(),
+        launchYear: projLaunchYear.trim(),
+        imageUrl: projImageUrl.trim(),
         order: Number(projOrder) || 1,
-        imageUrl: projImageUrl.trim().slice(0, 2000),
-        updatedAt: serverTimestamp(),
+        featured: projFeatured,
       });
       await refreshPublicData();
-      showToast('Project saved and updated across site.');
+      showToast('Project saved.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `projects/${cleanSlug}`);
-    }
-  };
-
-  const handleSeedProjects = async () => {
-    try {
-      const batch = writeBatch(db);
-      DEFAULT_PROJECTS.forEach((p) => {
-        batch.set(doc(db, 'projects', p.slug), {
-          slug: p.slug,
-          title: p.title,
-          summary: p.summary,
-          description: p.description || '',
-          location: p.location || '',
-          launchYear: p.launchYear || '',
-          featured: p.featured,
-          order: p.order,
-          imageUrl: p.imageUrl || '',
-          updatedAt: serverTimestamp(),
-        });
-      });
-      await batch.commit();
-      await refreshPublicData();
-      showToast('Default GHHF projects loaded into Firestore for editing.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'projects');
-    }
-  };
-
-  const handleSavePageContent = async (e: FormEvent) => {
-    e.preventDefault();
-    try {
-      await setDoc(doc(db, 'pageContent', pageSlug), {
-        slug: pageSlug,
-        heading: pageHeading.trim().slice(0, 160),
-        subheading: pageSubheading.trim().slice(0, 400),
-        body: pageBody.trim().slice(0, 3000),
-        updatedAt: serverTimestamp(),
-      });
-      await refreshPublicData();
-      showToast(`Saved editable content for ${pageSlug} page.`);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `pageContent/${pageSlug}`);
-    }
-  };
-
-  const handleSaveSettings = async (e: FormEvent) => {
-    e.preventDefault();
-    const ytId = ytVideoInput.trim() ? extractYouTubeId(ytVideoInput) || '' : '';
-    try {
-      await setDoc(doc(db, 'settings', 'site'), {
-        livesTouched: counterLives.trim().slice(0, 40) || '[ADD NUMBER]',
-        familiesSupported: counterFamilies.trim().slice(0, 40) || '[ADD NUMBER]',
-        volunteersConnected: counterVols.trim().slice(0, 40) || '[ADD NUMBER]',
-        socialInitiatives: counterInit.trim().slice(0, 40) || '[ADD NUMBER]',
-        youtubeVideoId: ytId,
-        updatedAt: serverTimestamp(),
-      });
-      await refreshPublicData();
-      showToast('Counters & site settings updated across devices.');
-    } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'settings/site');
-    }
-  };
-
-  const handleAssetUpload = async (
-    key: 'logo' | 'upi_qr',
-    e: ChangeEvent<HTMLInputElement>
-  ) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const { dataUrl, mimeType } = await compressImageToDataUrl(file, key === 'logo' ? 320 : 480);
-      await setDoc(doc(db, 'mediaAssets', key), {
-        key,
-        mimeType,
-        dataUrl,
-        updatedAt: serverTimestamp(),
-      });
-      await refreshPublicData();
-      showToast(key === 'logo' ? 'GHHF Logo uploaded!' : 'Official UPI QR updated!');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Upload failed.';
-      showToast(msg, 'error');
+      showToast(err instanceof Error ? err.message : 'Could not save project.', 'error');
     } finally {
-      e.target.value = '';
+      setProjSaving(false);
     }
-  };
-
-  if (!authReady) {
-    return (
-      <div className="min-h-[60vh] pt-[130px] pb-20 flex items-center justify-center bg-[#f3f5f7]">
-        <div className="text-[14px] text-[#666666]">Loading Admin Portal...</div>
-      </div>
-    );
   }
 
-  // Only sign-in screen in the entire website (strictly single-admin Email & Password)
-  if (!user || !isAdmin) {
-    const isUnverifiedOwner =
-      user &&
-      !user.emailVerified &&
-      user.email?.toLowerCase() === ADMIN_PRIMARY_EMAIL.toLowerCase();
-
-    return (
-      <section className="min-h-[75vh] pt-[140px] pb-24 bg-[#f3f5f7] flex items-center justify-center px-5">
-        <div className="max-w-md w-full bg-white border border-[#dfe6ee] rounded-[4px] p-9 shadow-sm">
-          <div className="w-16 h-16 rounded-full bg-[#ecfdf3] flex items-center justify-center mx-auto mb-5">
-            <ShieldCheck className="w-8 h-8 text-[#16a34a]" aria-hidden="true" />
-          </div>
-          <h1 className="text-[28px] font-bold text-black text-center mb-2">GHHF Admin Login</h1>
-          <p className="text-[13.5px] leading-[22px] text-[#666666] text-center mb-6">
-            Restricted access. Only the single authorized administrator ID and password can sign in.
-          </p>
-
-          {isUnverifiedOwner ? (
-            <div className="space-y-3">
-              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-[4px] text-[13px] text-amber-900">
-                Signed in as <strong>{user.email}</strong>, awaiting email verification for database security.
-              </div>
-              {loginError && (
-                <div role="alert" className="p-3 bg-red-50 border border-red-200 rounded-[4px] text-[12.5px] text-red-700">
-                  {loginError}
-                </div>
-              )}
-              <button
-                type="button"
-                onClick={handleSendVerification}
-                disabled={sendingVerification}
-                className="btn-success w-full text-[14px] py-3.5"
-              >
-                {sendingVerification ? 'Sending...' : 'Send Verification Email'}
-              </button>
-              <button
-                type="button"
-                onClick={handleRefreshVerification}
-                className="btn-primary w-full text-[14px] py-3.5"
-              >
-                I Have Verified — Refresh
-              </button>
-              <button
-                type="button"
-                onClick={handleSignOut}
-                className="w-full text-[13px] text-[#666666] hover:text-black py-1.5 cursor-pointer"
-              >
-                Sign Out
-              </button>
-            </div>
-          ) : user && !isAdmin ? (
-            <div className="space-y-4">
-              <div className="p-3.5 bg-red-50 border border-red-200 rounded-[4px] text-[13px] text-red-700">
-                Signed in as <strong>{user.email}</strong>, which is not permitted. Only the single authorized admin ID can access this panel.
-              </div>
-              <button type="button" onClick={handleSignOut} className="btn-primary w-full">
-                Sign Out
-              </button>
-            </div>
-          ) : (
-            <form onSubmit={handleSignIn} className="space-y-4" autoComplete="off">
-              <div>
-                <label htmlFor="admin-email" className="block text-[13px] font-medium text-black mb-1.5">
-                  Admin Email ID
-                </label>
-                <input
-                  id="admin-email"
-                  type="email"
-                  required
-                  value={loginEmail}
-                  onChange={(e) => setLoginEmail(e.target.value)}
-                  placeholder="Authorized admin email"
-                  autoComplete="username"
-                  className="w-full h-11 px-3.5 border border-[#dfe6ee] rounded-[4px] text-[14px] text-black focus:outline-none focus:border-[#16a34a]"
-                />
-              </div>
-              <div>
-                <label htmlFor="admin-password" className="block text-[13px] font-medium text-black mb-1.5">
-                  Password
-                </label>
-                <div className="relative">
-                  <input
-                    id="admin-password"
-                    type={showPassword ? 'text' : 'password'}
-                    required
-                    value={loginPassword}
-                    onChange={(e) => setLoginPassword(e.target.value)}
-                    placeholder="Enter admin password"
-                    autoComplete="current-password"
-                    className="w-full h-11 pl-3.5 pr-11 border border-[#dfe6ee] rounded-[4px] text-[14px] text-black focus:outline-none focus:border-[#16a34a]"
-                  />
-                  <button
-                    type="button"
-                    aria-label={showPassword ? 'Hide password' : 'Show password'}
-                    onClick={() => setShowPassword((v) => !v)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#949494] hover:text-black cursor-pointer"
-                  >
-                    {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
-              </div>
-
-              {loginError && (
-                <div role="alert" className="p-3 bg-red-50 border border-red-200 rounded-[4px] text-[12.5px] text-red-700 leading-[19px]">
-                  {loginError}
-                </div>
-              )}
-
-              <button
-                type="submit"
-                disabled={signingIn}
-                className="btn-success w-full"
-              >
-                {signingIn ? 'Signing In...' : 'Sign In to Admin Panel'}
-              </button>
-            </form>
-          )}
-
-          <div className="mt-6 text-center">
-            <a href="/index.html" className="text-[13px] text-[#949494] hover:text-[#16a34a]">
-              ← Return to Public Website
-            </a>
-          </div>
-        </div>
-      </section>
-    );
+  async function handleSeedProjects() {
+    try {
+      await api.seedProjects(DEFAULT_PROJECTS);
+      await refreshPublicData();
+      showToast('Default projects saved to MySQL.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Seed failed.', 'error');
+    }
   }
 
-  const totalPledged = donations.reduce((acc, d) => acc + d.amount, 0);
-  const queryLower = searchTerm.trim().toLowerCase();
+  async function handleSavePageContent(e: React.FormEvent) {
+    e.preventDefault();
+    if (!pageHeading.trim()) {
+      showToast('Heading is required.', 'error');
+      return;
+    }
+    setPageSaving(true);
+    try {
+      await api.savePageContent(pageSlug, {
+        heading: pageHeading.trim(),
+        subheading: pageSubheading.trim(),
+        body: pageBody.trim(),
+      });
+      await refreshPublicData();
+      showToast(`Saved "${pageSlug}" page content.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not save page content.', 'error');
+    } finally {
+      setPageSaving(false);
+    }
+  }
 
-  const filteredEnquiries = enquiries.filter(
-    (r) =>
-      !queryLower ||
-      r.name.toLowerCase().includes(queryLower) ||
-      r.email.toLowerCase().includes(queryLower) ||
-      r.subject.toLowerCase().includes(queryLower)
-  );
-  const filteredVolunteers = volunteers.filter(
-    (r) =>
-      !queryLower ||
-      r.name.toLowerCase().includes(queryLower) ||
-      r.city.toLowerCase().includes(queryLower) ||
-      r.interest.toLowerCase().includes(queryLower)
-  );
-  const filteredDonations = donations.filter(
-    (r) =>
-      !queryLower ||
-      r.receiptNo.toLowerCase().includes(queryLower) ||
-      r.donorName.toLowerCase().includes(queryLower) ||
-      r.purpose.toLowerCase().includes(queryLower)
-  );
+  async function handleSaveSettings(e: React.FormEvent) {
+    e.preventDefault();
+    setSettingsSaving(true);
+    try {
+      const cleanedYt = youtubeInput.trim() ? extractYouTubeId(youtubeInput) || '' : '';
+      if (youtubeInput.trim() && !cleanedYt) {
+        showToast('Enter a valid 11-character YouTube video ID or YouTube URL.', 'error');
+        setSettingsSaving(false);
+        return;
+      }
+      await api.saveSettings({
+        livesTouched: livesTouched.trim() || '[ADD NUMBER]',
+        familiesSupported: familiesSupported.trim() || '[ADD NUMBER]',
+        volunteersConnected: volunteersConnected.trim() || '[ADD NUMBER]',
+        socialInitiatives: socialInitiatives.trim() || '[ADD NUMBER]',
+        youtubeVideoId: cleanedYt,
+      });
+      await refreshPublicData();
+      showToast('Counters and video settings updated.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not save settings.', 'error');
+    } finally {
+      setSettingsSaving(false);
+    }
+  }
 
-  const navItems: { key: AdminTab; label: string; icon: typeof LayoutDashboard; count?: number }[] = [
+  async function handleMediaUpload(key: 'logo' | 'upi_qr', file: File | undefined) {
+    if (!file) return;
+    setUploadingKey(key);
+    try {
+      const maxDim = key === 'logo' ? 320 : 480;
+      const mime = key === 'logo' ? 'image/png' : 'image/webp';
+      const compressed = await compressImageFile(file, maxDim, mime);
+      await api.uploadMedia(key, compressed);
+      await refreshPublicData();
+      showToast(key === 'logo' ? 'GHHF logo updated.' : 'Official UPI QR updated.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Upload failed.', 'error');
+    } finally {
+      setUploadingKey(null);
+      if (key === 'logo' && logoInputRef.current) logoInputRef.current.value = '';
+      if (key === 'upi_qr' && qrInputRef.current) qrInputRef.current.value = '';
+    }
+  }
+
+  const tabs: { key: TabKey; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { key: 'overview', label: 'Overview', icon: LayoutDashboard },
-    { key: 'enquiries', label: 'Enquiries', icon: MessageSquare, count: enquiries.length },
-    { key: 'volunteers', label: 'Volunteers', icon: Users, count: volunteers.length },
-    { key: 'donations', label: 'Donations', icon: HandHeart, count: donations.length },
+    { key: 'enquiries', label: `Enquiries (${enquiries.length})`, icon: Mail },
+    { key: 'volunteers', label: `Volunteers (${volunteers.length})`, icon: Users },
+    { key: 'donations', label: `Donations (${donations.length})`, icon: HeartHandshake },
     { key: 'news', label: 'News Ticker', icon: Newspaper },
-    { key: 'gallery', label: 'Gallery', icon: ImagePlus },
-    { key: 'projects', label: 'Projects & Causes', icon: Globe },
-    { key: 'pages', label: 'Edit Pages', icon: FileImage },
-    { key: 'settings', label: 'Counters & Logo/QR', icon: ShieldCheck },
+    { key: 'gallery', label: 'Gallery', icon: ImageIcon },
+    { key: 'projects', label: 'Projects & Causes', icon: FolderKanban },
+    { key: 'pages', label: 'Edit Pages', icon: FileEdit },
+    { key: 'settings', label: 'Counters & Logo/QR', icon: Settings },
   ];
 
   return (
-    <section className="pt-[115px] pb-20 bg-[#f3f5f7] min-h-screen">
-      <div className="ghhf-container">
-        {/* Top Bar */}
-        <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-5 mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <GhhfLogo logoDataUrl={logoDataUrl} size={44} />
-            <div>
-              <h1 className="text-[22px] font-bold text-black leading-tight">GHHF Admin Portal</h1>
-              <div className="text-[12px] text-[#666666]">Signed in as {user.email}</div>
+    <PageShell currentPage="admin.html">
+      <InnerPageBanner
+        title="Admin Panel"
+        breadcrumb="Admin"
+        imageUrl={PHOTOS.heroCommunity}
+        subtitle="Restricted management portal for Glorious Human Help Foundation."
+      />
+      <section className="py-[70px] bg-[#f3f5f7] min-h-[65vh]">
+        <div className="ghhf-container">
+          {!authReady ? (
+            <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-12 text-center">
+              <RefreshCw className="w-6 h-6 text-[#16a34a] animate-spin mx-auto mb-3" />
+              <p className="text-[14px] text-[#949494]">Checking database and admin session...</p>
             </div>
-          </div>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                loadAdminRecords();
-                refreshPublicData();
-              }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-[#dfe6ee] rounded-[4px] text-[13px] font-medium text-black hover:border-[#16a34a] cursor-pointer"
-            >
-              <RefreshCw className={`w-4 h-4 ${loadingAdminData ? 'animate-spin' : ''}`} />
-              Refresh
-            </button>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-black text-white rounded-[4px] text-[13px] font-semibold hover:bg-[#16a34a] transition-colors cursor-pointer"
-            >
-              <LogOut className="w-4 h-4" />
-              Sign Out
-            </button>
-          </div>
-        </div>
-
-        {/* Navigation Tabs */}
-        <div className="flex flex-wrap gap-2 mb-6">
-          {navItems.map(({ key, label, icon: Icon, count }) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => {
-                setTab(key);
-                setSearchTerm('');
-              }}
-              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-[4px] text-[13px] font-semibold transition-colors whitespace-nowrap cursor-pointer ${
-                tab === key
-                  ? 'bg-[#16a34a] text-white'
-                  : 'bg-white border border-[#dfe6ee] text-black hover:border-[#16a34a]'
-              }`}
-            >
-              <Icon className="w-4 h-4" aria-hidden="true" />
-              {label}
-              {typeof count === 'number' && (
-                <span className={`text-[11px] tabular-nums ${tab === key ? 'text-white/90' : 'text-[#949494]'}`}>
-                  ({count})
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
-
-        {/* OVERVIEW */}
-        {tab === 'overview' && (
-          <div className="space-y-6">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
-              {[
-                { label: 'Contact Enquiries', value: String(enquiries.length), action: () => setTab('enquiries') },
-                { label: 'Volunteer Leads', value: String(volunteers.length), action: () => setTab('volunteers') },
-                { label: 'Donation Records', value: String(donations.length), action: () => setTab('donations') },
-                { label: 'Recorded Pledges (₹)', value: formatINR(totalPledged), action: () => setTab('donations') },
-              ].map((tile) => (
-                <button
-                  key={tile.label}
-                  type="button"
-                  onClick={tile.action}
-                  className="bg-white border border-[#dfe6ee] rounded-[4px] p-6 text-left hover:border-[#16a34a] transition-colors cursor-pointer"
-                >
-                  <div className="text-[12px] font-medium text-[#949494] uppercase tracking-[0.04em]">
-                    {tile.label}
-                  </div>
-                  <div className="text-[32px] font-bold text-[#16a34a] tabular-nums mt-2 leading-none">
-                    {tile.value}
-                  </div>
-                </button>
-              ))}
-            </div>
-
-            <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-6">
-              <h2 className="text-[18px] font-bold text-black mb-2">Quick Setup Checklist</h2>
-              <ul className="text-[14px] text-[#555555] space-y-2 list-disc list-inside">
-                <li>
-                  Upload your official <strong>GHHF circular logo</strong> and <strong>HDFC UPI QR code</strong> in{' '}
-                  <button type="button" onClick={() => setTab('settings')} className="text-[#16a34a] font-semibold hover:underline cursor-pointer">
-                    Counters & Logo/QR
-                  </button>
-                  .
-                </li>
-                <li>
-                  Replace the four <strong>[ADD NUMBER]</strong> Home impact counters when your official numbers are ready.
-                </li>
-                <li>
-                  Publish live daily updates inside <strong>News Ticker</strong> to feed both the Home slider and Gallery page.
-                </li>
-                <li>
-                  Verify bank/UPI transfers inside <strong>Donations</strong> to sync status with public Receipt Lookup.
-                </li>
-              </ul>
-            </div>
-          </div>
-        )}
-
-        {/* ENQUIRIES */}
-        {tab === 'enquiries' && (
-          <div className="bg-white border border-[#dfe6ee] rounded-[4px] overflow-hidden">
-            <div className="p-5 border-b border-[#dfe6ee] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <h2 className="text-[19px] font-bold text-black">Contact Enquiries & Leads</h2>
-              <div className="flex flex-wrap gap-2">
-                <input
-                  type="text"
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder="Search enquiries..."
-                  className="h-9 px-3 border border-[#dfe6ee] rounded-[4px] text-[13px] text-black focus:outline-none focus:border-[#16a34a]"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    downloadCsv(
-                      'ghhf-enquiries.csv',
-                      ['Date', 'Name', 'Mobile', 'Email', 'Subject', 'Message', 'Status'],
-                      filteredEnquiries.map((r) => [r.dateLabel, r.name, r.mobile, r.email, r.subject, r.message, r.status])
-                    )
-                  }
-                  className="inline-flex items-center gap-1.5 px-3 h-9 border border-[#dfe6ee] rounded-[4px] text-[12.5px] font-semibold text-black hover:border-[#16a34a] cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" /> CSV
-                </button>
+          ) : !dbConnected ? (
+            <div className="max-w-[680px] mx-auto bg-white border border-[#dfe6ee] rounded-[4px] p-8 md:p-10 shadow-sm">
+              <div className="flex items-start gap-4 mb-5">
+                <div className="w-11 h-11 rounded-[4px] bg-[#ecfdf3] flex items-center justify-center shrink-0">
+                  <Database className="w-5 h-5 text-[#16a34a]" />
+                </div>
+                <div>
+                  <h2 className="text-[24px] font-bold text-black leading-tight mb-1">
+                    {dbConfigured ? 'MySQL Database Connection Pending' : 'Connect Hostinger MySQL Database'}
+                  </h2>
+                  <p className="text-[14px] text-[#6b7280] leading-[24px]">
+                    This portal stores all enquiries, volunteers, donations, news, gallery items, and
+                    settings in your Hostinger MySQL database via{' '}
+                    <span className="font-semibold text-black">db.js</span> and{' '}
+                    <span className="font-semibold text-black">mysql2</span>.
+                  </p>
+                </div>
               </div>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-[13px]">
-                <thead className="bg-[#f3f5f7] border-b border-[#dfe6ee] text-[11.5px] uppercase text-[#555555]">
-                  <tr>
-                    <th className="py-3 px-4">Date</th>
-                    <th className="py-3 px-4">Name & Contact</th>
-                    <th className="py-3 px-4">Subject & Message</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">Delete</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#dfe6ee]">
-                  {filteredEnquiries.length === 0 ? (
-                    <tr>
-                      <td colSpan={5} className="py-10 text-center text-[#949494]">
-                        No contact enquiries recorded yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    filteredEnquiries.map((r) => (
-                      <tr key={r.id}>
-                        <td className="py-3.5 px-4 text-[#666666] whitespace-nowrap tabular-nums">{r.dateLabel}</td>
-                        <td className="py-3.5 px-4">
-                          <div className="font-semibold text-black">{r.name}</div>
-                          <div className="text-[#666666] tabular-nums">{r.mobile}</div>
-                          <div className="text-[#949494] break-all">{r.email}</div>
-                        </td>
-                        <td className="py-3.5 px-4 max-w-md">
-                          <div className="font-semibold text-black">{r.subject}</div>
-                          <p className="text-[#666666] mt-0.5 whitespace-pre-wrap">{r.message}</p>
-                        </td>
-                        <td className="py-3.5 px-4">
-                          <select
-                            value={r.status}
-                            onChange={(e) => updateEnquiryStatus(r.id, e.target.value as EnquiryRow['status'])}
-                            className="h-8 px-2 border border-[#dfe6ee] rounded-[4px] bg-white text-[12.5px] text-black"
-                          >
-                            <option value="new">New</option>
-                            <option value="contacted">Contacted</option>
-                            <option value="resolved">Resolved</option>
-                          </select>
-                        </td>
-                        <td className="py-3.5 px-4 text-right">
-                          <button
-                            type="button"
-                            aria-label="Delete enquiry"
-                            onClick={() => deleteEnquiry(r.id)}
-                            className="p-2 text-[#949494] hover:text-red-600 cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
 
-        {/* VOLUNTEERS */}
-        {tab === 'volunteers' && (
-          <div className="bg-white border border-[#dfe6ee] rounded-[4px] overflow-hidden">
-            <div className="p-5 border-b border-[#dfe6ee] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <h2 className="text-[19px] font-bold text-black">Volunteer Registrations</h2>
-              <div className="flex flex-wrap gap-2">
-                <input
-                  type="text"
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder="Search volunteers..."
-                  className="h-9 px-3 border border-[#dfe6ee] rounded-[4px] text-[13px] text-black focus:outline-none focus:border-[#16a34a]"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    downloadCsv(
-                      'ghhf-volunteers.csv',
-                      ['Date', 'Name', 'Mobile', 'Email', 'City', 'Profession', 'Interest', 'Status'],
-                      filteredVolunteers.map((r) => [r.dateLabel, r.name, r.mobile, r.email, r.city, r.profession, r.interest, r.status])
-                    )
-                  }
-                  className="inline-flex items-center gap-1.5 px-3 h-9 border border-[#dfe6ee] rounded-[4px] text-[12.5px] font-semibold text-black hover:border-[#16a34a] cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" /> CSV
-                </button>
-              </div>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-[13px]">
-                <thead className="bg-[#f3f5f7] border-b border-[#dfe6ee] text-[11.5px] uppercase text-[#555555]">
-                  <tr>
-                    <th className="py-3 px-4">Date</th>
-                    <th className="py-3 px-4">Volunteer</th>
-                    <th className="py-3 px-4">City / Profession</th>
-                    <th className="py-3 px-4">Interest</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">Delete</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#dfe6ee]">
-                  {filteredVolunteers.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="py-10 text-center text-[#949494]">
-                        No volunteer registrations yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    filteredVolunteers.map((r) => (
-                      <tr key={r.id}>
-                        <td className="py-3.5 px-4 text-[#666666] whitespace-nowrap tabular-nums">{r.dateLabel}</td>
-                        <td className="py-3.5 px-4">
-                          <div className="font-semibold text-black">{r.name}</div>
-                          <div className="text-[#666666] tabular-nums">{r.mobile}</div>
-                          <div className="text-[#949494] break-all">{r.email}</div>
-                        </td>
-                        <td className="py-3.5 px-4 text-[#555555]">
-                          <div className="font-medium text-black">{r.city}</div>
-                          <div>{r.profession || '—'}</div>
-                        </td>
-                        <td className="py-3.5 px-4 text-[#15803d] font-medium">{r.interest}</td>
-                        <td className="py-3.5 px-4">
-                          <select
-                            value={r.status}
-                            onChange={(e) => updateVolunteerStatus(r.id, e.target.value as VolunteerRow['status'])}
-                            className="h-8 px-2 border border-[#dfe6ee] rounded-[4px] bg-white text-[12.5px] text-black"
-                          >
-                            <option value="new">New</option>
-                            <option value="contacted">Contacted</option>
-                            <option value="active">Active</option>
-                            <option value="archived">Archived</option>
-                          </select>
-                        </td>
-                        <td className="py-3.5 px-4 text-right">
-                          <button
-                            type="button"
-                            aria-label="Delete volunteer"
-                            onClick={() => deleteVolunteer(r.id)}
-                            className="p-2 text-[#949494] hover:text-red-600 cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {/* DONATIONS */}
-        {tab === 'donations' && (
-          <div className="bg-white border border-[#dfe6ee] rounded-[4px] overflow-hidden">
-            <div className="p-5 border-b border-[#dfe6ee] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h2 className="text-[19px] font-bold text-black">Donations & Receipt Records</h2>
-                <p className="text-[12px] text-[#949494]">
-                  Changing status updates the donor’s public Receipt Lookup instantly.
+              <div className="bg-[#f8fafc] border border-[#dfe6ee] rounded-[4px] p-5 mb-6 text-[13px] text-[#374151] space-y-2">
+                <p className="font-semibold text-black">Required Hostinger environment variables:</p>
+                <ul className="list-disc pl-5 space-y-1 font-mono text-[12px]">
+                  <li>DB_HOST</li>
+                  <li>DB_PORT=3306</li>
+                  <li>DB_USER</li>
+                  <li>DB_PASSWORD</li>
+                  <li>DB_NAME</li>
+                  <li>ADMIN_EMAIL={effectiveAdminEmail}</li>
+                  <li>ADMIN_PASSWORD (optional — or set it here on first login)</li>
+                </ul>
+                <p className="text-[12px] text-[#6b7280] pt-1">
+                  All required tables are created automatically on the first successful connection.
                 </p>
               </div>
-              <div className="flex flex-wrap gap-2">
-                <input
-                  type="text"
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder="Search receipt/donor..."
-                  className="h-9 px-3 border border-[#dfe6ee] rounded-[4px] text-[13px] text-black focus:outline-none focus:border-[#16a34a]"
-                />
+
+              <div className="flex flex-wrap items-center gap-3">
                 <button
                   type="button"
-                  onClick={() =>
-                    downloadCsv(
-                      'ghhf-donations.csv',
-                      ['Date', 'Receipt No.', 'Donor', 'Mobile', 'Email', 'Amount', 'Purpose', 'Method', 'UTR', 'Status'],
-                      filteredDonations.map((r) => [
-                        r.dateLabel,
-                        r.receiptNo,
-                        r.donorName,
-                        r.mobile,
-                        r.email,
-                        r.amount,
-                        r.purpose,
-                        r.paymentMethod,
-                        r.utrReference,
-                        r.status,
-                      ])
-                    )
-                  }
-                  className="inline-flex items-center gap-1.5 px-3 h-9 border border-[#dfe6ee] rounded-[4px] text-[12.5px] font-semibold text-black hover:border-[#16a34a] cursor-pointer"
+                  onClick={handleRetryConnection}
+                  className="btn-success inline-flex items-center gap-2 !py-3 !px-6 text-[14px]"
                 >
-                  <Download className="w-3.5 h-3.5" /> CSV
+                  <RefreshCw className="w-4 h-4" />
+                  Retry Connection
                 </button>
+                <a href="index.html" className="btn-primary !py-3 !px-6 text-[14px]">
+                  Back to Website
+                </a>
               </div>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-[13px]">
-                <thead className="bg-[#f3f5f7] border-b border-[#dfe6ee] text-[11.5px] uppercase text-[#555555]">
-                  <tr>
-                    <th className="py-3 px-4">Date & Receipt</th>
-                    <th className="py-3 px-4">Donor</th>
-                    <th className="py-3 px-4">Amount & Purpose</th>
-                    <th className="py-3 px-4">Status</th>
-                    <th className="py-3 px-4 text-right">PDF / Delete</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#dfe6ee]">
-                  {filteredDonations.length === 0 ? (
-                    <tr>
-                      <td colSpan={5} className="py-10 text-center text-[#949494]">
-                        No donation records yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    filteredDonations.map((r) => (
-                      <tr key={r.id}>
-                        <td className="py-3.5 px-4 whitespace-nowrap tabular-nums">
-                          <div className="font-bold text-black">{r.receiptNo}</div>
-                          <div className="text-[#949494]">{r.dateLabel}</div>
-                        </td>
-                        <td className="py-3.5 px-4">
-                          <div className="font-semibold text-black">{r.donorName}</div>
-                          <div className="text-[#666666] tabular-nums">{r.mobile}</div>
-                          <div className="text-[#949494] break-all">{r.email}</div>
-                        </td>
-                        <td className="py-3.5 px-4">
-                          <div className="font-bold text-[#16a34a] tabular-nums">{formatINR(r.amount)}</div>
-                          <div className="text-black">{r.purpose}</div>
-                          <div className="text-[11.5px] text-[#949494]">
-                            {r.paymentMethod.replace('_', ' ')} {r.utrReference ? `· UTR: ${r.utrReference}` : ''}
-                          </div>
-                        </td>
-                        <td className="py-3.5 px-4">
-                          <select
-                            value={r.status}
-                            onChange={(e) => updateDonationStatus(r, e.target.value as DonationRow['status'])}
-                            className="h-8 px-2 border border-[#dfe6ee] rounded-[4px] bg-white text-[12.5px] text-black"
-                          >
-                            <option value="pending_verification">Pending Verification</option>
-                            <option value="verified">Verified</option>
-                            <option value="rejected">Rejected</option>
-                          </select>
-                        </td>
-                        <td className="py-3.5 px-4 text-right whitespace-nowrap space-x-1">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              downloadSampleReceiptPdf({
-                                receiptNo: r.receiptNo,
-                                donorName: r.donorName,
-                                purpose: r.purpose,
-                                amount: r.amount,
-                                dateLabel: r.dateLabel,
-                                status: r.status,
-                                logoDataUrl,
-                              })
-                            }
-                            className="px-2.5 py-1.5 border border-[#dfe6ee] rounded-[4px] text-[11.5px] font-semibold text-black hover:border-[#16a34a] cursor-pointer"
-                          >
-                            Receipt
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              downloadSampleCertificatePdf({
-                                receiptNo: r.receiptNo,
-                                donorName: r.donorName,
-                                purpose: r.purpose,
-                                amount: r.amount,
-                                dateLabel: r.dateLabel,
-                                status: r.status,
-                                logoDataUrl,
-                              })
-                            }
-                            className="px-2.5 py-1.5 border border-[#dfe6ee] rounded-[4px] text-[11.5px] font-semibold text-black hover:border-[#16a34a] cursor-pointer"
-                          >
-                            Cert
-                          </button>
-                          <button
-                            type="button"
-                            aria-label="Delete donation"
-                            onClick={() => deleteDonation(r)}
-                            className="p-1.5 text-[#949494] hover:text-red-600 cursor-pointer"
-                          >
-                            <Trash2 className="w-4 h-4 inline" />
-                          </button>
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
-
-        {/* NEWS TICKER */}
-        {tab === 'news' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <form
-              onSubmit={handleAddNews}
-              className="lg:col-span-5 bg-white border border-[#dfe6ee] rounded-[4px] p-6 space-y-4 h-fit"
-            >
-              <h2 className="text-[19px] font-bold text-black flex items-center gap-2">
-                <Plus className="w-5 h-5 text-[#16a34a]" />
-                Add News / Ticker Item
-              </h2>
-              <input
-                type="text"
-                required
-                maxLength={180}
-                value={newsTitle}
-                onChange={(e) => setNewsTitle(e.target.value)}
-                placeholder="Headline (e.g., Health Camp this Sunday)"
-                className="w-full h-11 px-3.5 border border-[#dfe6ee] rounded-[4px] text-[13.5px] text-black"
-              />
-              <div className="grid grid-cols-2 gap-3">
-                <input
-                  type="text"
-                  required
-                  maxLength={32}
-                  value={newsDate}
-                  onChange={(e) => setNewsDate(e.target.value)}
-                  placeholder="Date label (e.g., Jan 2027)"
-                  className="h-11 px-3.5 border border-[#dfe6ee] rounded-[4px] text-[13.5px] text-black"
-                />
-                <select
-                  value={newsCategory}
-                  onChange={(e) => setNewsCategory(e.target.value as 'news' | 'event' | 'update')}
-                  className="h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[13.5px] text-black bg-white"
-                >
-                  <option value="news">News</option>
-                  <option value="event">Event</option>
-                  <option value="update">Update</option>
-                </select>
+          ) : !isAdmin ? (
+            <div className="max-w-[460px] mx-auto bg-white border border-[#dfe6ee] rounded-[4px] p-8 md:p-10 shadow-sm">
+              <div className="flex items-center gap-3 mb-6">
+                <div className="w-11 h-11 rounded-[4px] bg-[#ecfdf3] flex items-center justify-center shrink-0">
+                  <Lock className="w-5 h-5 text-[#16a34a]" />
+                </div>
+                <div>
+                  <h2 className="text-[22px] font-bold text-black leading-tight">
+                    {needsAdminSetup ? 'First-Time Admin Setup' : 'Single Admin Sign In'}
+                  </h2>
+                  <p className="text-[12.5px] text-[#949494]">
+                    Authorized ID: <span className="text-black font-medium">{effectiveAdminEmail}</span>
+                  </p>
+                </div>
               </div>
-              <textarea
-                rows={3}
-                maxLength={600}
-                value={newsSummary}
-                onChange={(e) => setNewsSummary(e.target.value)}
-                placeholder="Optional short summary..."
-                className="w-full p-3.5 border border-[#dfe6ee] rounded-[4px] text-[13.5px] text-black"
-              />
-              <button type="submit" className="btn-success text-[14px] py-3 px-6 w-full">
-                Publish Update
-              </button>
-              <button
-                type="button"
-                onClick={handleSeedDefaultNews}
-                className="text-[12.5px] text-[#16a34a] font-medium hover:underline w-full text-center cursor-pointer"
-              >
-                Save default starter updates into Firestore
-              </button>
-            </form>
 
-            <div className="lg:col-span-7 bg-white border border-[#dfe6ee] rounded-[4px] divide-y divide-[#dfe6ee]">
-              {news.map((item) => (
-                <div key={item.id} className="p-5 flex items-start justify-between gap-4">
+              {authError && (
+                <div className="mb-5 p-3.5 rounded-[4px] bg-red-50 border border-red-200 text-red-700 text-[13px] flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{authError}</span>
+                </div>
+              )}
+
+              {needsAdminSetup ? (
+                <form onSubmit={handleSetupSubmit} className="space-y-4">
+                  <p className="text-[13px] text-[#6b7280] leading-[22px]">
+                    No admin password is set yet. Create the single password for{' '}
+                    <span className="font-semibold text-black">{effectiveAdminEmail}</span>. Once saved,
+                    first-time setup locks permanently.
+                  </p>
                   <div>
-                    <div className="text-[12px] font-medium text-[#15803d] mb-1">
-                      {item.date} · {item.category.toUpperCase()}
+                    <label className="block text-[12px] font-semibold uppercase tracking-[0.5px] text-black mb-1.5">
+                      Admin Email (Locked)
+                    </label>
+                    <input
+                      type="email"
+                      value={effectiveAdminEmail}
+                      readOnly
+                      className="w-full h-11 px-3.5 border border-[#dfe6ee] bg-[#f3f5f7] text-[#4b5563] rounded-[4px] text-[14px]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[12px] font-semibold uppercase tracking-[0.5px] text-black mb-1.5">
+                      Create Password (min. 8 characters)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        value={loginPassword}
+                        onChange={(e) => setLoginPassword(e.target.value)}
+                        required
+                        minLength={8}
+                        className="w-full h-11 pl-3.5 pr-10 border border-[#dfe6ee] rounded-[4px] text-[14px] focus:outline-none focus:border-[#16a34a]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-[#949494] hover:text-black"
+                        aria-label="Toggle password visibility"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
                     </div>
-                    <div className="text-[15px] font-bold text-black">{item.title}</div>
-                    {item.summary && <p className="text-[13px] text-[#666666] mt-1">{item.summary}</p>}
+                  </div>
+                  <div>
+                    <label className="block text-[12px] font-semibold uppercase tracking-[0.5px] text-black mb-1.5">
+                      Confirm Password
+                    </label>
+                    <input
+                      type={showPassword ? 'text' : 'password'}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      required
+                      minLength={8}
+                      className="w-full h-11 px-3.5 border border-[#dfe6ee] rounded-[4px] text-[14px] focus:outline-none focus:border-[#16a34a]"
+                    />
                   </div>
                   <button
-                    type="button"
-                    aria-label="Delete news item"
-                    onClick={() => handleDeleteNews(item.id)}
-                    className="p-2 text-[#949494] hover:text-red-600 cursor-pointer shrink-0"
+                    type="submit"
+                    disabled={authBusy}
+                    className="btn-success w-full !py-3.5 text-[14px] disabled:opacity-60"
                   >
-                    <Trash2 className="w-4 h-4" />
+                    {authBusy ? 'Saving...' : 'Set Password & Sign In'}
                   </button>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* GALLERY */}
-        {tab === 'gallery' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <form
-              onSubmit={handleAddGallery}
-              className="lg:col-span-5 bg-white border border-[#dfe6ee] rounded-[4px] p-6 space-y-4 h-fit"
-            >
-              <h2 className="text-[19px] font-bold text-black">Add Gallery Photo / Video</h2>
-              <input
-                type="text"
-                required
-                maxLength={140}
-                value={galTitle}
-                onChange={(e) => setGalTitle(e.target.value)}
-                placeholder="Item Title"
-                className="w-full h-11 px-3.5 border border-[#dfe6ee] rounded-[4px] text-[13.5px] text-black"
-              />
-              <div className="grid grid-cols-2 gap-3">
-                <select
-                  value={galType}
-                  onChange={(e) => setGalType(e.target.value as 'photo' | 'video')}
-                  className="h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[13.5px] text-black bg-white"
-                >
-                  <option value="photo">Photo URL</option>
-                  <option value="video">YouTube Video</option>
-                </select>
-                <input
-                  type="text"
-                  required
-                  maxLength={60}
-                  value={galCategory}
-                  onChange={(e) => setGalCategory(e.target.value)}
-                  placeholder="Category"
-                  className="h-11 px-3.5 border border-[#dfe6ee] rounded-[4px] text-[13.5px] text-black"
-                />
-              </div>
-              <input
-                type="text"
-                required
-                maxLength={2000}
-                value={galUrl}
-                onChange={(e) => setGalUrl(e.target.value)}
-                placeholder={galType === 'photo' ? 'https://... or /assets/photo.jpg' : 'YouTube URL or 11-char ID'}
-                className="w-full h-11 px-3.5 border border-[#dfe6ee] rounded-[4px] text-[13.5px] text-black"
-              />
-              <textarea
-                rows={2}
-                maxLength={500}
-                value={galCaption}
-                onChange={(e) => setGalCaption(e.target.value)}
-                placeholder="Optional caption..."
-                className="w-full p-3 border border-[#dfe6ee] rounded-[4px] text-[13.5px] text-black"
-              />
-              <button type="submit" className="btn-success text-[14px] py-3 px-6 w-full">
-                Add to Gallery
-              </button>
-            </form>
-
-            <div className="lg:col-span-7 grid grid-cols-1 sm:grid-cols-2 gap-4 h-fit">
-              {gallery.map((g) => (
-                <div key={g.id} className="bg-white border border-[#dfe6ee] rounded-[4px] p-4 flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="text-[11.5px] text-[#15803d] font-medium">
-                      {g.mediaType.toUpperCase()} · {g.category}
+                </form>
+              ) : (
+                <form onSubmit={handleLoginSubmit} className="space-y-4">
+                  <div>
+                    <label className="block text-[12px] font-semibold uppercase tracking-[0.5px] text-black mb-1.5">
+                      Admin Email
+                    </label>
+                    <input
+                      type="email"
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                      required
+                      autoComplete="username"
+                      className="w-full h-11 px-3.5 border border-[#dfe6ee] rounded-[4px] text-[14px] focus:outline-none focus:border-[#16a34a]"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[12px] font-semibold uppercase tracking-[0.5px] text-black mb-1.5">
+                      Password
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        value={loginPassword}
+                        onChange={(e) => setLoginPassword(e.target.value)}
+                        required
+                        autoComplete="current-password"
+                        className="w-full h-11 pl-3.5 pr-10 border border-[#dfe6ee] rounded-[4px] text-[14px] focus:outline-none focus:border-[#16a34a]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword((prev) => !prev)}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-[#949494] hover:text-black"
+                        aria-label="Toggle password visibility"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
                     </div>
-                    <div className="text-[14px] font-bold text-black truncate">{g.title}</div>
-                    {g.caption && <p className="text-[12px] text-[#666666] mt-1 line-clamp-2">{g.caption}</p>}
                   </div>
                   <button
-                    type="button"
-                    aria-label="Delete gallery item"
-                    onClick={() => handleDeleteGallery(g.id)}
-                    className="p-1.5 text-[#949494] hover:text-red-600 cursor-pointer shrink-0"
+                    type="submit"
+                    disabled={authBusy}
+                    className="btn-success w-full !py-3.5 text-[14px] disabled:opacity-60"
                   >
-                    <Trash2 className="w-4 h-4" />
+                    {authBusy ? 'Signing In...' : 'Sign In to Admin Panel'}
                   </button>
-                </div>
-              ))}
+                </form>
+              )}
             </div>
-          </div>
-        )}
-
-        {/* PROJECTS */}
-        {tab === 'projects' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <form
-              onSubmit={handleSaveProject}
-              className="lg:col-span-5 bg-white border border-[#dfe6ee] rounded-[4px] p-6 space-y-3.5 h-fit"
-            >
-              <h2 className="text-[19px] font-bold text-black">Create / Update Project</h2>
-              <div className="grid grid-cols-2 gap-3">
-                <input
-                  type="text"
-                  required
-                  value={projSlug}
-                  onChange={(e) => setProjSlug(e.target.value)}
-                  placeholder="slug (e.g., education)"
-                  className="h-10 px-3 border border-[#dfe6ee] rounded-[4px] text-[13px] text-black"
-                />
-                <input
-                  type="number"
-                  min={0}
-                  max={999}
-                  value={projOrder}
-                  onChange={(e) => setProjOrder(Number(e.target.value))}
-                  placeholder="Order"
-                  className="h-10 px-3 border border-[#dfe6ee] rounded-[4px] text-[13px] text-black tabular-nums"
-                />
-              </div>
-              <input
-                type="text"
-                required
-                value={projTitle}
-                onChange={(e) => setProjTitle(e.target.value)}
-                placeholder="Project Title"
-                className="w-full h-10 px-3 border border-[#dfe6ee] rounded-[4px] text-[13px] text-black"
-              />
-              <textarea
-                required
-                rows={2}
-                value={projSummary}
-                onChange={(e) => setProjSummary(e.target.value)}
-                placeholder="Short summary..."
-                className="w-full p-3 border border-[#dfe6ee] rounded-[4px] text-[13px] text-black"
-              />
-              <textarea
-                rows={3}
-                value={projDesc}
-                onChange={(e) => setProjDesc(e.target.value)}
-                placeholder="Full description for Causes page..."
-                className="w-full p-3 border border-[#dfe6ee] rounded-[4px] text-[13px] text-black"
-              />
-              <div className="grid grid-cols-2 gap-3">
-                <input
-                  type="text"
-                  value={projLocation}
-                  onChange={(e) => setProjLocation(e.target.value)}
-                  placeholder="Location"
-                  className="h-10 px-3 border border-[#dfe6ee] rounded-[4px] text-[13px] text-black"
-                />
-                <input
-                  type="text"
-                  value={projYear}
-                  onChange={(e) => setProjYear(e.target.value)}
-                  placeholder="Launch / Status"
-                  className="h-10 px-3 border border-[#dfe6ee] rounded-[4px] text-[13px] text-black"
-                />
-              </div>
-              <input
-                type="text"
-                value={projImageUrl}
-                onChange={(e) => setProjImageUrl(e.target.value)}
-                placeholder="Image URL (optional)"
-                className="w-full h-10 px-3 border border-[#dfe6ee] rounded-[4px] text-[13px] text-black"
-              />
-              <label className="flex items-center gap-2 text-[13px] text-black">
-                <input
-                  type="checkbox"
-                  checked={projFeatured}
-                  onChange={(e) => setProjFeatured(e.target.checked)}
-                />
-                Mark as featured project
-              </label>
-              <button type="submit" className="btn-success text-[14px] py-3 px-6 w-full">
-                Save Project
-              </button>
-              <button
-                type="button"
-                onClick={handleSeedProjects}
-                className="text-[12.5px] text-[#16a34a] font-medium hover:underline w-full text-center cursor-pointer"
-              >
-                Load all 5 default causes into Firestore
-              </button>
-            </form>
-
-            <div className="lg:col-span-7 bg-white border border-[#dfe6ee] rounded-[4px] divide-y divide-[#dfe6ee]">
-              {projects.map((p) => (
-                <div key={p.id} className="p-5 flex items-start justify-between gap-4">
+          ) : (
+            <div className="space-y-6">
+              {/* Top admin bar */}
+              <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-5 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <CheckCircle2 className="w-5 h-5 text-[#16a34a] shrink-0" />
                   <div>
-                    <div className="text-[12px] text-[#15803d] font-medium">
-                      #{p.slug} · Order {p.order} {p.launchYear ? `· ${p.launchYear}` : ''}
-                    </div>
-                    <div className="text-[16px] font-bold text-black">{p.title}</div>
-                    <p className="text-[13px] text-[#666666] mt-1">{p.summary}</p>
+                    <p className="text-[14px] font-semibold text-black">{effectiveAdminEmail}</p>
+                    <p className="text-[12px] text-[#949494]">Connected to Hostinger MySQL Database</p>
                   </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5">
                   <button
                     type="button"
                     onClick={() => {
-                      setProjSlug(p.slug);
-                      setProjTitle(p.title);
-                      setProjSummary(p.summary);
-                      setProjDesc(p.description || '');
-                      setProjLocation(p.location || '');
-                      setProjYear(p.launchYear || '');
-                      setProjOrder(p.order);
-                      setProjImageUrl(p.imageUrl || '');
-                      setProjFeatured(p.featured);
+                      loadAdminRecords();
+                      refreshPublicData();
                     }}
-                    className="px-3 py-1.5 border border-[#dfe6ee] rounded-[4px] text-[12px] font-semibold text-black hover:border-[#16a34a] shrink-0 cursor-pointer"
+                    className="px-4 py-2 border border-[#dfe6ee] rounded-[4px] text-[13px] font-medium text-black hover:border-[#16a34a] hover:text-[#16a34a] inline-flex items-center gap-1.5"
                   >
-                    Edit
+                    <RefreshCw className={`w-3.5 h-3.5 ${recordsLoading ? 'animate-spin' : ''}`} />
+                    Refresh
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="px-4 py-2 bg-black text-white rounded-[4px] text-[13px] font-semibold hover:bg-[#16a34a] inline-flex items-center gap-1.5"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Sign Out
                   </button>
                 </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* EDIT PAGES */}
-        {tab === 'pages' && (
-          <form
-            onSubmit={handleSavePageContent}
-            className="bg-white border border-[#dfe6ee] rounded-[4px] p-6 sm:p-8 max-w-2xl space-y-4"
-          >
-            <h2 className="text-[20px] font-bold text-black">Edit Public Page Headings & Intro</h2>
-            <div>
-              <label className="block text-[13px] font-medium text-black mb-1">Choose Page</label>
-              <select
-                value={pageSlug}
-                onChange={(e) => setPageSlug(e.target.value as typeof pageSlug)}
-                className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px] text-black bg-white"
-              >
-                <option value="about">About Us (about.html)</option>
-                <option value="causes">Causes (causes.html)</option>
-                <option value="home">Home (index.html)</option>
-                <option value="transparency">Transparency (transparency.html)</option>
-                <option value="contact">Contact (contact.html)</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-[13px] font-medium text-black mb-1">Banner Heading *</label>
-              <input
-                type="text"
-                required
-                maxLength={160}
-                value={pageHeading}
-                onChange={(e) => setPageHeading(e.target.value)}
-                placeholder="Page H1 Heading"
-                className="w-full h-11 px-3.5 border border-[#dfe6ee] rounded-[4px] text-[14px] text-black"
-              />
-            </div>
-            <div>
-              <label className="block text-[13px] font-medium text-black mb-1">Subtitle</label>
-              <input
-                type="text"
-                maxLength={400}
-                value={pageSubheading}
-                onChange={(e) => setPageSubheading(e.target.value)}
-                placeholder="Banner subtitle text"
-                className="w-full h-11 px-3.5 border border-[#dfe6ee] rounded-[4px] text-[14px] text-black"
-              />
-            </div>
-            <div>
-              <label className="block text-[13px] font-medium text-black mb-1">Introductory Body Copy</label>
-              <textarea
-                rows={5}
-                maxLength={3000}
-                value={pageBody}
-                onChange={(e) => setPageBody(e.target.value)}
-                placeholder="Optional custom story/introductory text..."
-                className="w-full p-3.5 border border-[#dfe6ee] rounded-[4px] text-[14px] text-black"
-              />
-            </div>
-            <button type="submit" className="btn-success text-[14px] py-3.5 px-7">
-              Save Page Content
-            </button>
-          </form>
-        )}
-
-        {/* SETTINGS: COUNTERS, VIDEO & UPLOADABLE LOGO / QR */}
-        {tab === 'settings' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-            <form
-              onSubmit={handleSaveSettings}
-              className="lg:col-span-6 bg-white border border-[#dfe6ee] rounded-[4px] p-6 sm:p-8 space-y-4"
-            >
-              <h2 className="text-[20px] font-bold text-black">Home Impact Counters & Video</h2>
-              <p className="text-[13px] text-[#949494]">
-                Enter plain numbers (e.g., 2500) to animate a 1000ms count-up on scroll, or leave as <strong>[ADD NUMBER]</strong>.
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div>
-                  <label className="block text-[12.5px] font-medium text-black mb-1">Lives Touched</label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={40}
-                    value={counterLives}
-                    onChange={(e) => setCounterLives(e.target.value)}
-                    className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px] text-black tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[12.5px] font-medium text-black mb-1">Families Supported</label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={40}
-                    value={counterFamilies}
-                    onChange={(e) => setCounterFamilies(e.target.value)}
-                    className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px] text-black tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[12.5px] font-medium text-black mb-1">Volunteers Connected</label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={40}
-                    value={counterVols}
-                    onChange={(e) => setCounterVols(e.target.value)}
-                    className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px] text-black tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[12.5px] font-medium text-black mb-1">Social Initiatives</label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={40}
-                    value={counterInit}
-                    onChange={(e) => setCounterInit(e.target.value)}
-                    className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px] text-black tabular-nums"
-                  />
-                </div>
               </div>
-              <div>
-                <label className="block text-[12.5px] font-medium text-black mb-1">
-                  Official YouTube Video ID or URL (for Home play banner)
-                </label>
-                <input
-                  type="text"
-                  value={ytVideoInput}
-                  onChange={(e) => setYtVideoInput(e.target.value)}
-                  placeholder="Optional YouTube URL or 11-character ID"
-                  className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px] text-black"
-                />
-              </div>
-              <button type="submit" className="btn-success text-[14px] py-3.5 px-7">
-                Save Counters & Settings
-              </button>
-            </form>
 
-            {/* Uploadable Logo & Official UPI QR */}
-            <div className="lg:col-span-6 space-y-6">
-              <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-6 flex flex-col sm:flex-row items-center gap-6">
-                <GhhfLogo logoDataUrl={logoDataUrl} size={84} />
-                <div className="flex-1 text-center sm:text-left">
-                  <h3 className="text-[17px] font-bold text-black">GHHF Circular Logo</h3>
-                  <p className="text-[12.5px] text-[#949494] mt-1 mb-3">
-                    Automatically synced across the header, footer, and downloadable PDF receipts.
-                  </p>
-                  <label className="inline-flex items-center gap-2 px-4 py-2 bg-[#16a34a] hover:bg-[#15803d] text-white text-[13px] font-semibold rounded-[4px] cursor-pointer transition-colors">
-                    <Upload className="w-4 h-4" />
-                    Upload Logo (PNG/JPG)
+              {/* Navigation Tabs */}
+              <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-2 flex flex-wrap gap-1.5">
+                {tabs.map((tab) => {
+                  const Icon = tab.icon;
+                  const active = activeTab === tab.key;
+                  return (
+                    <button
+                      key={tab.key}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(tab.key);
+                        setPendingDelete(null);
+                      }}
+                      className={`px-3.5 py-2.5 rounded-[4px] text-[13px] font-semibold inline-flex items-center gap-2 transition-colors ${
+                        active
+                          ? 'bg-[#16a34a] text-white'
+                          : 'text-[#374151] hover:bg-[#ecfdf3] hover:text-[#16a34a]'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4" />
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* OVERVIEW TAB */}
+              {activeTab === 'overview' && (
+                <div className="space-y-6">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+                    {[
+                      { label: 'Contact Enquiries', value: enquiries.length, tab: 'enquiries' as TabKey },
+                      { label: 'Volunteer Leads', value: volunteers.length, tab: 'volunteers' as TabKey },
+                      { label: 'Donation Pledges', value: donations.length, tab: 'donations' as TabKey },
+                      { label: 'Pending Verification', value: stats.pendingCount, tab: 'donations' as TabKey },
+                    ].map((card) => (
+                      <button
+                        key={card.label}
+                        type="button"
+                        onClick={() => setActiveTab(card.tab)}
+                        className="text-left bg-white border border-[#dfe6ee] rounded-[4px] p-6 hover:border-[#16a34a] transition-colors"
+                      >
+                        <p className="text-[12px] uppercase tracking-[0.6px] text-[#949494] mb-2">
+                          {card.label}
+                        </p>
+                        <p className="text-[36px] font-bold text-[#16a34a] leading-none">
+                          {card.value}
+                        </p>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                    <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-6">
+                      <p className="text-[12px] uppercase tracking-[0.6px] text-[#949494] mb-1">
+                        Verified Donations Recorded
+                      </p>
+                      <p className="text-[28px] font-bold text-black">{formatINR(stats.verifiedTotal)}</p>
+                      <p className="text-[12px] text-[#949494] mt-2">
+                        Only records manually marked Verified after HDFC bank check are counted here.
+                      </p>
+                    </div>
+                    <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-6">
+                      <p className="text-[12px] uppercase tracking-[0.6px] text-[#949494] mb-1">
+                        Published Content
+                      </p>
+                      <p className="text-[14px] text-black leading-[26px]">
+                        {news.length} News Items · {gallery.length} Gallery Items · {projects.length} Projects
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('settings')}
+                        className="mt-3 text-[13px] font-semibold text-[#16a34a] hover:underline"
+                      >
+                        Edit Counters, Logo &amp; UPI QR →
+                      </button>
+                    </div>
+                    <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-6">
+                      <p className="text-[12px] uppercase tracking-[0.6px] text-[#949494] mb-2">
+                        Quick Exports
+                      </p>
+                      <div className="flex flex-col gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            exportCsv(
+                              'ghhf-donations.csv',
+                              ['Receipt', 'Donor', 'Mobile', 'Email', 'Amount', 'Purpose', 'Method', 'UTR', 'Status', 'Date'],
+                              donations.map((d) => [d.receiptNo, d.donorName, d.mobile, d.email, d.amount, d.purpose, d.paymentMethod, d.utrReference, d.status, d.dateLabel])
+                            )
+                          }
+                          className="text-left text-[13px] font-medium text-black hover:text-[#16a34a] inline-flex items-center gap-2"
+                        >
+                          <Download className="w-4 h-4" /> Export Donations CSV
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            exportCsv(
+                              'ghhf-volunteers.csv',
+                              ['Name', 'Mobile', 'Email', 'City', 'Profession', 'Interest', 'Status', 'Date'],
+                              volunteers.map((v) => [v.name, v.mobile, v.email, v.city, v.profession, v.interest, v.status, v.dateLabel])
+                            )
+                          }
+                          className="text-left text-[13px] font-medium text-black hover:text-[#16a34a] inline-flex items-center gap-2"
+                        >
+                          <Download className="w-4 h-4" /> Export Volunteers CSV
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            exportCsv(
+                              'ghhf-enquiries.csv',
+                              ['Name', 'Mobile', 'Email', 'Subject', 'Message', 'Status', 'Date'],
+                              enquiries.map((q) => [q.name, q.mobile, q.email, q.subject, q.message, q.status, q.dateLabel])
+                            )
+                          }
+                          className="text-left text-[13px] font-medium text-black hover:text-[#16a34a] inline-flex items-center gap-2"
+                        >
+                          <Download className="w-4 h-4" /> Export Enquiries CSV
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ENQUIRIES TAB */}
+              {activeTab === 'enquiries' && (
+                <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+                    <h3 className="text-[20px] font-bold text-black">Contact Enquiries</h3>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        exportCsv(
+                          'ghhf-enquiries.csv',
+                          ['Name', 'Mobile', 'Email', 'Subject', 'Message', 'Status', 'Date'],
+                          enquiries.map((q) => [q.name, q.mobile, q.email, q.subject, q.message, q.status, q.dateLabel])
+                        )
+                      }
+                      className="px-4 py-2 border border-[#dfe6ee] rounded-[4px] text-[13px] font-semibold hover:border-[#16a34a] hover:text-[#16a34a] inline-flex items-center gap-1.5"
+                    >
+                      <Download className="w-4 h-4" /> Export CSV
+                    </button>
+                  </div>
+                  {enquiries.length === 0 ? (
+                    <p className="text-[14px] text-[#949494] py-8 text-center">No enquiries recorded yet.</p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-[13px]">
+                        <thead>
+                          <tr className="border-b border-[#dfe6ee] text-[12px] uppercase text-[#6b7280]">
+                            <th className="py-3 pr-4">Date</th>
+                            <th className="py-3 pr-4">Name &amp; Contact</th>
+                            <th className="py-3 pr-4">Subject / Message</th>
+                            <th className="py-3 pr-4">Status</th>
+                            <th className="py-3 text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {enquiries.map((row) => (
+                            <tr key={row.id} className="border-b border-[#f0f3f6] align-top">
+                              <td className="py-3.5 pr-4 whitespace-nowrap text-[#6b7280]">{row.dateLabel}</td>
+                              <td className="py-3.5 pr-4">
+                                <div className="font-semibold text-black">{row.name}</div>
+                                <div className="text-[#6b7280]">{row.mobile}</div>
+                                <div className="text-[#6b7280]">{row.email}</div>
+                              </td>
+                              <td className="py-3.5 pr-4 max-w-[360px]">
+                                <div className="font-semibold text-black mb-0.5">{row.subject}</div>
+                                <div className="text-[#6b7280] whitespace-pre-wrap">{row.message}</div>
+                              </td>
+                              <td className="py-3.5 pr-4">
+                                <select
+                                  value={row.status}
+                                  onChange={(e) => handleStatusUpdate('enquiry', row.id, e.target.value)}
+                                  className="border border-[#dfe6ee] rounded-[4px] px-2.5 py-1.5 text-[12px] bg-white"
+                                >
+                                  <option value="new">New</option>
+                                  <option value="contacted">Contacted</option>
+                                  <option value="resolved">Resolved</option>
+                                </select>
+                              </td>
+                              <td className="py-3.5 text-right whitespace-nowrap">
+                                {pendingDelete?.type === 'enquiry' && pendingDelete.id === row.id ? (
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleConfirmDelete('enquiry', row.id)}
+                                      className="px-2.5 py-1 bg-red-600 text-white rounded-[4px] text-[12px] font-semibold"
+                                    >
+                                      Confirm
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setPendingDelete(null)}
+                                      className="px-2 py-1 border border-[#dfe6ee] rounded-[4px] text-[12px]"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPendingDelete({ type: 'enquiry', id: row.id })}
+                                    className="text-red-600 hover:text-red-800 p-1"
+                                    aria-label="Delete enquiry"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* VOLUNTEERS TAB */}
+              {activeTab === 'volunteers' && (
+                <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+                    <h3 className="text-[20px] font-bold text-black">Volunteer Registrations</h3>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        exportCsv(
+                          'ghhf-volunteers.csv',
+                          ['Name', 'Mobile', 'Email', 'City', 'Profession', 'Interest', 'Status', 'Date'],
+                          volunteers.map((v) => [v.name, v.mobile, v.email, v.city, v.profession, v.interest, v.status, v.dateLabel])
+                        )
+                      }
+                      className="px-4 py-2 border border-[#dfe6ee] rounded-[4px] text-[13px] font-semibold hover:border-[#16a34a] hover:text-[#16a34a] inline-flex items-center gap-1.5"
+                    >
+                      <Download className="w-4 h-4" /> Export CSV
+                    </button>
+                  </div>
+                  {volunteers.length === 0 ? (
+                    <p className="text-[14px] text-[#949494] py-8 text-center">No volunteer registrations yet.</p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-[13px]">
+                        <thead>
+                          <tr className="border-b border-[#dfe6ee] text-[12px] uppercase text-[#6b7280]">
+                            <th className="py-3 pr-4">Date</th>
+                            <th className="py-3 pr-4">Volunteer</th>
+                            <th className="py-3 pr-4">City / Profession</th>
+                            <th className="py-3 pr-4">Interest</th>
+                            <th className="py-3 pr-4">Status</th>
+                            <th className="py-3 text-right">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {volunteers.map((row) => (
+                            <tr key={row.id} className="border-b border-[#f0f3f6] align-top">
+                              <td className="py-3.5 pr-4 whitespace-nowrap text-[#6b7280]">{row.dateLabel}</td>
+                              <td className="py-3.5 pr-4">
+                                <div className="font-semibold text-black">{row.name}</div>
+                                <div className="text-[#6b7280]">{row.mobile}</div>
+                                <div className="text-[#6b7280]">{row.email}</div>
+                              </td>
+                              <td className="py-3.5 pr-4">
+                                <div className="text-black">{row.city}</div>
+                                <div className="text-[#6b7280]">{row.profession || '—'}</div>
+                              </td>
+                              <td className="py-3.5 pr-4 text-black font-medium">{row.interest}</td>
+                              <td className="py-3.5 pr-4">
+                                <select
+                                  value={row.status}
+                                  onChange={(e) => handleStatusUpdate('volunteer', row.id, e.target.value)}
+                                  className="border border-[#dfe6ee] rounded-[4px] px-2.5 py-1.5 text-[12px] bg-white"
+                                >
+                                  <option value="new">New</option>
+                                  <option value="contacted">Contacted</option>
+                                  <option value="active">Active</option>
+                                  <option value="archived">Archived</option>
+                                </select>
+                              </td>
+                              <td className="py-3.5 text-right whitespace-nowrap">
+                                {pendingDelete?.type === 'volunteer' && pendingDelete.id === row.id ? (
+                                  <span className="inline-flex items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleConfirmDelete('volunteer', row.id)}
+                                      className="px-2.5 py-1 bg-red-600 text-white rounded-[4px] text-[12px] font-semibold"
+                                    >
+                                      Confirm
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setPendingDelete(null)}
+                                      className="px-2 py-1 border border-[#dfe6ee] rounded-[4px] text-[12px]"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPendingDelete({ type: 'volunteer', id: row.id })}
+                                    className="text-red-600 hover:text-red-800 p-1"
+                                    aria-label="Delete volunteer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* DONATIONS TAB */}
+              {activeTab === 'donations' && (
+                <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3 mb-5">
+                    <div>
+                      <h3 className="text-[20px] font-bold text-black">Donation Pledges</h3>
+                      <p className="text-[12.5px] text-[#949494]">
+                        Verify bank credit against HDFC Account {GHHF_INFO.bank.accountNo} before switching status to Verified.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        exportCsv(
+                          'ghhf-donations.csv',
+                          ['Receipt', 'Donor', 'Mobile', 'Email', 'Amount', 'Purpose', 'Method', 'UTR', 'Status', 'Date'],
+                          donations.map((d) => [d.receiptNo, d.donorName, d.mobile, d.email, d.amount, d.purpose, d.paymentMethod, d.utrReference, d.status, d.dateLabel])
+                        )
+                      }
+                      className="px-4 py-2 border border-[#dfe6ee] rounded-[4px] text-[13px] font-semibold hover:border-[#16a34a] hover:text-[#16a34a] inline-flex items-center gap-1.5"
+                    >
+                      <Download className="w-4 h-4" /> Export CSV
+                    </button>
+                  </div>
+                  {donations.length === 0 ? (
+                    <p className="text-[14px] text-[#949494] py-8 text-center">No donation pledges recorded yet.</p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse text-[13px]">
+                        <thead>
+                          <tr className="border-b border-[#dfe6ee] text-[12px] uppercase text-[#6b7280]">
+                            <th className="py-3 pr-4">Receipt &amp; Date</th>
+                            <th className="py-3 pr-4">Donor</th>
+                            <th className="py-3 pr-4">Amount &amp; Purpose</th>
+                            <th className="py-3 pr-4">UTR / Method</th>
+                            <th className="py-3 pr-4">Status</th>
+                            <th className="py-3 text-right">PDFs / Action</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {donations.map((row) => (
+                            <tr key={row.id} className="border-b border-[#f0f3f6] align-top">
+                              <td className="py-3.5 pr-4 whitespace-nowrap">
+                                <div className="font-mono font-semibold text-black">{row.receiptNo}</div>
+                                <div className="text-[#6b7280] text-[12px]">{row.dateLabel}</div>
+                              </td>
+                              <td className="py-3.5 pr-4">
+                                <div className="font-semibold text-black">{row.donorName}</div>
+                                <div className="text-[#6b7280]">{row.mobile}</div>
+                                <div className="text-[#6b7280]">{row.email}</div>
+                              </td>
+                              <td className="py-3.5 pr-4">
+                                <div className="font-bold text-[#16a34a]">{formatINR(row.amount)}</div>
+                                <div className="text-[#6b7280]">{row.purpose}</div>
+                              </td>
+                              <td className="py-3.5 pr-4">
+                                <div className="text-black uppercase text-[12px]">{row.paymentMethod}</div>
+                                <div className="font-mono text-[12px] text-[#6b7280]">
+                                  {row.utrReference || '—'}
+                                </div>
+                              </td>
+                              <td className="py-3.5 pr-4">
+                                <select
+                                  value={row.status}
+                                  onChange={(e) => handleStatusUpdate('donation', row.id, e.target.value)}
+                                  className="border border-[#dfe6ee] rounded-[4px] px-2.5 py-1.5 text-[12px] bg-white"
+                                >
+                                  <option value="pending_verification">Pending Verification</option>
+                                  <option value="verified">Verified</option>
+                                  <option value="rejected">Rejected</option>
+                                </select>
+                                <div className="text-[11px] text-[#949494] mt-1">
+                                  {row.isSample ? 'Unverified / Sample' : 'Verified record'}
+                                </div>
+                              </td>
+                              <td className="py-3.5 text-right whitespace-nowrap space-x-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    downloadSampleReceiptPdf({
+                                      receiptNo: row.receiptNo,
+                                      donorName: row.donorName,
+                                      purpose: row.purpose,
+                                      amount: row.amount,
+                                      dateLabel: row.dateLabel,
+                                      status: row.status,
+                                      logoDataUrl,
+                                    })
+                                  }
+                                  title="Download watermarked sample receipt"
+                                  className="p-1.5 border border-[#dfe6ee] rounded-[4px] hover:border-[#16a34a] hover:text-[#16a34a] inline-flex"
+                                >
+                                  <FileText className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    downloadSampleCertificatePdf({
+                                      receiptNo: row.receiptNo,
+                                      donorName: row.donorName,
+                                      purpose: row.purpose,
+                                      amount: row.amount,
+                                      dateLabel: row.dateLabel,
+                                      status: row.status,
+                                      logoDataUrl,
+                                    })
+                                  }
+                                  title="Download watermarked sample certificate"
+                                  className="p-1.5 border border-[#dfe6ee] rounded-[4px] hover:border-[#16a34a] hover:text-[#16a34a] inline-flex"
+                                >
+                                  <Award className="w-3.5 h-3.5" />
+                                </button>
+                                {pendingDelete?.type === 'donation' && pendingDelete.id === row.id ? (
+                                  <span className="inline-flex items-center gap-1 ml-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleConfirmDelete('donation', row.id)}
+                                      className="px-2 py-1 bg-red-600 text-white rounded-[4px] text-[11px] font-semibold"
+                                    >
+                                      Confirm
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setPendingDelete(null)}
+                                      className="px-2 py-1 border border-[#dfe6ee] rounded-[4px] text-[11px]"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setPendingDelete({ type: 'donation', id: row.id })}
+                                    className="text-red-600 hover:text-red-800 p-1 inline-flex"
+                                    aria-label="Delete donation"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* NEWS TAB */}
+              {activeTab === 'news' && (
+                <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+                  <form
+                    onSubmit={handleAddNews}
+                    className="lg:col-span-2 bg-white border border-[#dfe6ee] rounded-[4px] p-6 space-y-4 h-fit"
+                  >
+                    <h3 className="text-[18px] font-bold text-black">Publish News / Event</h3>
+                    <div>
+                      <label className="block text-[12px] font-semibold uppercase mb-1">Headline</label>
+                      <input
+                        type="text"
+                        value={newsTitle}
+                        onChange={(e) => setNewsTitle(e.target.value)}
+                        required
+                        className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                        placeholder="e.g. Health awareness camp announced"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[12px] font-semibold uppercase mb-1">Date / Label</label>
+                        <input
+                          type="text"
+                          value={newsDate}
+                          onChange={(e) => setNewsDate(e.target.value)}
+                          className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                          placeholder="Upcoming 2027"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[12px] font-semibold uppercase mb-1">Category</label>
+                        <select
+                          value={newsCategory}
+                          onChange={(e) => setNewsCategory(e.target.value as 'news' | 'event' | 'update')}
+                          className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px] bg-white"
+                        >
+                          <option value="update">Update</option>
+                          <option value="news">News</option>
+                          <option value="event">Event</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[12px] font-semibold uppercase mb-1">Summary</label>
+                      <textarea
+                        rows={3}
+                        value={newsSummary}
+                        onChange={(e) => setNewsSummary(e.target.value)}
+                        className="w-full p-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={newsSaving}
+                      className="btn-success w-full !py-3 text-[14px] inline-flex items-center justify-center gap-2"
+                    >
+                      <Plus className="w-4 h-4" />
+                      {newsSaving ? 'Publishing...' : 'Add Headline'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSeedNews}
+                      className="w-full py-2.5 border border-[#dfe6ee] rounded-[4px] text-[13px] font-medium hover:border-[#16a34a] hover:text-[#16a34a]"
+                    >
+                      Load Default GHHF News Items
+                    </button>
+                  </form>
+
+                  <div className="lg:col-span-3 bg-white border border-[#dfe6ee] rounded-[4px] p-6 space-y-3">
+                    <h3 className="text-[18px] font-bold text-black mb-2">Current Ticker Items</h3>
+                    {news.map((item) => (
+                      <div
+                        key={item.id}
+                        className="border border-[#dfe6ee] rounded-[4px] p-4 flex items-start justify-between gap-4"
+                      >
+                        <div>
+                          <div className="text-[11px] font-semibold uppercase text-[#16a34a] mb-1">
+                            {item.category} · {item.date}
+                          </div>
+                          <div className="text-[14px] font-semibold text-black">{item.title}</div>
+                          {item.summary && (
+                            <p className="text-[13px] text-[#6b7280] mt-1">{item.summary}</p>
+                          )}
+                        </div>
+                        {pendingDelete?.type === 'news' && pendingDelete.id === item.id ? (
+                          <div className="flex flex-col gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleConfirmDelete('news', item.id)}
+                              className="px-2.5 py-1 bg-red-600 text-white rounded-[4px] text-[12px]"
+                            >
+                              Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPendingDelete(null)}
+                              className="px-2.5 py-1 border border-[#dfe6ee] rounded-[4px] text-[12px]"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setPendingDelete({ type: 'news', id: item.id })}
+                            className="text-red-600 hover:text-red-800 p-1 shrink-0"
+                            aria-label="Delete news item"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* GALLERY TAB */}
+              {activeTab === 'gallery' && (
+                <div className="space-y-6">
+                  <form
+                    onSubmit={handleAddGallery}
+                    className="bg-white border border-[#dfe6ee] rounded-[4px] p-6 grid grid-cols-1 md:grid-cols-2 gap-4"
+                  >
+                    <h3 className="md:col-span-2 text-[18px] font-bold text-black">Add Gallery Photo or Video</h3>
+                    <div>
+                      <label className="block text-[12px] font-semibold uppercase mb-1">Title</label>
+                      <input
+                        type="text"
+                        value={galTitle}
+                        onChange={(e) => setGalTitle(e.target.value)}
+                        required
+                        className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[12px] font-semibold uppercase mb-1">Type</label>
+                        <select
+                          value={galType}
+                          onChange={(e) => setGalType(e.target.value as 'photo' | 'video')}
+                          className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px] bg-white"
+                        >
+                          <option value="photo">Photo</option>
+                          <option value="video">Video (YouTube)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[12px] font-semibold uppercase mb-1">Category</label>
+                        <input
+                          type="text"
+                          value={galCategory}
+                          onChange={(e) => setGalCategory(e.target.value)}
+                          className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                          placeholder="Education"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[12px] font-semibold uppercase mb-1">
+                        {galType === 'video' ? 'YouTube URL or Video ID' : 'Image URL (https://...)'}
+                      </label>
+                      <input
+                        type="text"
+                        value={galUrl}
+                        onChange={(e) => setGalUrl(e.target.value)}
+                        required
+                        className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[12px] font-semibold uppercase mb-1">Caption</label>
+                      <input
+                        type="text"
+                        value={galCaption}
+                        onChange={(e) => setGalCaption(e.target.value)}
+                        className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <button
+                        type="submit"
+                        disabled={galSaving}
+                        className="btn-success !py-3 !px-6 text-[14px] inline-flex items-center gap-2"
+                      >
+                        <Plus className="w-4 h-4" />
+                        {galSaving ? 'Saving...' : 'Add to Gallery'}
+                      </button>
+                    </div>
+                  </form>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                    {gallery.map((item) => (
+                      <div key={item.id} className="bg-white border border-[#dfe6ee] rounded-[4px] overflow-hidden">
+                        {item.mediaType === 'photo' && item.mediaUrl ? (
+                          <img
+                            src={safeExternalHref(item.mediaUrl)}
+                            alt={item.title}
+                            className="w-full h-44 object-cover bg-[#f3f5f7]"
+                          />
+                        ) : (
+                          <div className="w-full h-44 bg-[#ecfdf3] flex items-center justify-center text-[13px] font-semibold text-[#15803d]">
+                            VIDEO: {item.mediaUrl || 'No YouTube ID set'}
+                          </div>
+                        )}
+                        <div className="p-4 flex items-start justify-between gap-3">
+                          <div>
+                            <div className="text-[11px] uppercase font-semibold text-[#16a34a] mb-0.5">
+                              {item.category}
+                            </div>
+                            <div className="text-[14px] font-bold text-black">{item.title}</div>
+                            {item.caption && <p className="text-[12px] text-[#6b7280] mt-1">{item.caption}</p>}
+                          </div>
+                          {pendingDelete?.type === 'gallery' && pendingDelete.id === item.id ? (
+                            <div className="flex flex-col gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleConfirmDelete('gallery', item.id)}
+                                className="px-2 py-1 bg-red-600 text-white rounded-[4px] text-[11px]"
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setPendingDelete(null)}
+                                className="px-2 py-1 border border-[#dfe6ee] rounded-[4px] text-[11px]"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setPendingDelete({ type: 'gallery', id: item.id })}
+                              className="text-red-600 hover:text-red-800 p-1 shrink-0"
+                              aria-label="Delete gallery item"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* PROJECTS TAB */}
+              {activeTab === 'projects' && (
+                <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
+                  <div className="lg:col-span-2 bg-white border border-[#dfe6ee] rounded-[4px] p-6 space-y-3 h-fit">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-[18px] font-bold text-black">Select Project</h3>
+                      <button
+                        type="button"
+                        onClick={handleSeedProjects}
+                        className="text-[12px] font-semibold text-[#16a34a] hover:underline"
+                      >
+                        Seed Defaults
+                      </button>
+                    </div>
+                    {projects.map((p) => (
+                      <button
+                        key={p.slug}
+                        type="button"
+                        onClick={() => loadProjectIntoForm(p)}
+                        className="w-full text-left border border-[#dfe6ee] rounded-[4px] p-3.5 hover:border-[#16a34a] transition-colors"
+                      >
+                        <div className="text-[14px] font-bold text-black">{p.title}</div>
+                        <div className="text-[12px] text-[#949494]">
+                          {p.slug} · {p.launchYear || 'Ongoing'}
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+
+                  <form
+                    onSubmit={handleSaveProject}
+                    className="lg:col-span-3 bg-white border border-[#dfe6ee] rounded-[4px] p-6 space-y-4"
+                  >
+                    <h3 className="text-[18px] font-bold text-black">Add / Edit Project</h3>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-[12px] font-semibold uppercase mb-1">Slug</label>
+                        <input
+                          type="text"
+                          value={projSlug}
+                          onChange={(e) => setProjSlug(e.target.value)}
+                          required
+                          placeholder="vriddhashram"
+                          className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[12px] font-semibold uppercase mb-1">Title</label>
+                        <input
+                          type="text"
+                          value={projTitle}
+                          onChange={(e) => setProjTitle(e.target.value)}
+                          required
+                          className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[12px] font-semibold uppercase mb-1">Short Summary</label>
+                      <input
+                        type="text"
+                        value={projSummary}
+                        onChange={(e) => setProjSummary(e.target.value)}
+                        required
+                        className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[12px] font-semibold uppercase mb-1">Full Description</label>
+                      <textarea
+                        rows={4}
+                        value={projDesc}
+                        onChange={(e) => setProjDesc(e.target.value)}
+                        className="w-full p-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                      <div>
+                        <label className="block text-[12px] font-semibold uppercase mb-1">Location</label>
+                        <input
+                          type="text"
+                          value={projLocation}
+                          onChange={(e) => setProjLocation(e.target.value)}
+                          className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[12px] font-semibold uppercase mb-1">Launch / Status</label>
+                        <input
+                          type="text"
+                          value={projLaunchYear}
+                          onChange={(e) => setProjLaunchYear(e.target.value)}
+                          className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[12px] font-semibold uppercase mb-1">Sort Order</label>
+                        <input
+                          type="number"
+                          min={0}
+                          value={projOrder}
+                          onChange={(e) => setProjOrder(e.target.value)}
+                          className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[12px] font-semibold uppercase mb-1">Image URL</label>
+                      <input
+                        type="text"
+                        value={projImageUrl}
+                        onChange={(e) => setProjImageUrl(e.target.value)}
+                        className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                      />
+                    </div>
+                    <label className="inline-flex items-center gap-2 text-[13px] font-medium text-black">
+                      <input
+                        type="checkbox"
+                        checked={projFeatured}
+                        onChange={(e) => setProjFeatured(e.target.checked)}
+                      />
+                      Featured project
+                    </label>
+                    <div>
+                      <button
+                        type="submit"
+                        disabled={projSaving}
+                        className="btn-success !py-3 !px-6 text-[14px]"
+                      >
+                        {projSaving ? 'Saving...' : 'Save Project'}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              )}
+
+              {/* EDIT PAGES TAB */}
+              {activeTab === 'pages' && (
+                <form
+                  onSubmit={handleSavePageContent}
+                  className="bg-white border border-[#dfe6ee] rounded-[4px] p-6 max-w-[780px] space-y-4"
+                >
+                  <h3 className="text-[18px] font-bold text-black">Edit Page Headings &amp; Intro Copy</h3>
+                  <div>
+                    <label className="block text-[12px] font-semibold uppercase mb-1">Page</label>
+                    <select
+                      value={pageSlug}
+                      onChange={(e) => setPageSlug(e.target.value as (typeof EDITABLE_PAGE_SLUGS)[number])}
+                      className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px] bg-white"
+                    >
+                      {EDITABLE_PAGE_SLUGS.map((slug) => (
+                        <option key={slug} value={slug}>
+                          {slug.toUpperCase()}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[12px] font-semibold uppercase mb-1">Heading</label>
                     <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp"
-                      onChange={(e) => handleAssetUpload('logo', e)}
-                      className="hidden"
+                      type="text"
+                      value={pageHeading}
+                      onChange={(e) => setPageHeading(e.target.value)}
+                      required
+                      className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
                     />
-                  </label>
-                </div>
-              </div>
-
-              <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-6 flex flex-col sm:flex-row items-center gap-6">
-                <UpiQrDisplay upiQrDataUrl={upiQrDataUrl} sizeClass="w-36 h-36" />
-                <div className="flex-1 text-center sm:text-left">
-                  <h3 className="text-[17px] font-bold text-black">Official HDFC UPI QR Code</h3>
-                  <p className="text-[12.5px] text-[#949494] mt-1 mb-3">
-                    UPI: <strong className="text-black">{GHHF_INFO.bank.upiId}</strong>. Upload your official bank QR image here to show it on Home and Donate.
-                  </p>
-                  <label className="inline-flex items-center gap-2 px-4 py-2 bg-[#16a34a] hover:bg-[#15803d] text-white text-[13px] font-semibold rounded-[4px] cursor-pointer transition-colors">
-                    <Upload className="w-4 h-4" />
-                    Upload Official QR
+                  </div>
+                  <div>
+                    <label className="block text-[12px] font-semibold uppercase mb-1">Subheading</label>
                     <input
-                      type="file"
-                      accept="image/png,image/jpeg,image/webp"
-                      onChange={(e) => handleAssetUpload('upi_qr', e)}
-                      className="hidden"
+                      type="text"
+                      value={pageSubheading}
+                      onChange={(e) => setPageSubheading(e.target.value)}
+                      className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
                     />
-                  </label>
-                </div>
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-    </section>
-  );
-}
+                  </div>
+                  <div>
+                    <label className="block text-[12px] font-semibold uppercase mb-1">Intro Body</label>
+                    <textarea
+                      rows={5}
+                      value={pageBody}
+                      onChange={(e) => setPageBody(e.target.value)}
+                      className="w-full p-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={pageSaving}
+                    className="btn-success !py-3 !px-6 text-[14px]"
+                  >
+                    {pageSaving ? 'Saving...' : 'Save Page Copy'}
+                  </button>
+                </form>
+              )}
 
-export function AdminPage() {
-  return (
-    <PageShell currentPage="admin">
-      <AdminWorkspace />
+              {/* SETTINGS / COUNTERS / LOGO & QR TAB */}
+              {activeTab === 'settings' && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  <form
+                    onSubmit={handleSaveSettings}
+                    className="bg-white border border-[#dfe6ee] rounded-[4px] p-6 space-y-4"
+                  >
+                    <h3 className="text-[18px] font-bold text-black">Home Impact Counters &amp; Video</h3>
+                    <p className="text-[13px] text-[#949494]">
+                      Replace <span className="font-mono">[ADD NUMBER]</span> only when verified foundation figures are ready.
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-[12px] font-semibold uppercase mb-1">Lives Touched</label>
+                        <input
+                          type="text"
+                          value={livesTouched}
+                          onChange={(e) => setLivesTouched(e.target.value)}
+                          className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[12px] font-semibold uppercase mb-1">Families Supported</label>
+                        <input
+                          type="text"
+                          value={familiesSupported}
+                          onChange={(e) => setFamiliesSupported(e.target.value)}
+                          className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[12px] font-semibold uppercase mb-1">Volunteers Connected</label>
+                        <input
+                          type="text"
+                          value={volunteersConnected}
+                          onChange={(e) => setVolunteersConnected(e.target.value)}
+                          className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[12px] font-semibold uppercase mb-1">Social Initiatives</label>
+                        <input
+                          type="text"
+                          value={socialInitiatives}
+                          onChange={(e) => setSocialInitiatives(e.target.value)}
+                          className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[12px] font-semibold uppercase mb-1">
+                        Official YouTube Video ID or URL (optional)
+                      </label>
+                      <input
+                        type="text"
+                        value={youtubeInput}
+                        onChange={(e) => setYoutubeInput(e.target.value)}
+                        placeholder="e.g. dQw4w9WgXcQ or https://youtu.be/..."
+                        className="w-full h-11 px-3 border border-[#dfe6ee] rounded-[4px] text-[14px]"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={settingsSaving}
+                      className="btn-success !py-3 !px-6 text-[14px]"
+                    >
+                      {settingsSaving ? 'Saving...' : 'Save Counters & Video'}
+                    </button>
+                  </form>
+
+                  <div className="bg-white border border-[#dfe6ee] rounded-[4px] p-6 space-y-6">
+                    <h3 className="text-[18px] font-bold text-black">Logo &amp; Official HDFC UPI QR</h3>
+
+                    <div className="border border-[#dfe6ee] rounded-[4px] p-4 flex items-center gap-4">
+                      <div className="w-20 h-20 rounded-full bg-[#f3f5f7] border border-[#dfe6ee] overflow-hidden flex items-center justify-center shrink-0">
+                        {logoDataUrl ? (
+                          <img src={logoDataUrl} alt="GHHF Logo" className="w-full h-full object-contain" />
+                        ) : (
+                          <span className="text-[11px] font-bold text-[#16a34a]">GHHF</span>
+                        )}
+                      </div>
+                      <div className="space-y-2">
+                        <div className="text-[14px] font-bold text-black">Circular Foundation Logo</div>
+                        <p className="text-[12px] text-[#949494]">
+                          Auto-compressed to PNG/WebP (max 320px). Displayed across all pages and PDFs.
+                        </p>
+                        <input
+                          ref={logoInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          className="hidden"
+                          onChange={(e) => handleMediaUpload('logo', e.target.files?.[0])}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => logoInputRef.current?.click()}
+                          disabled={uploadingKey === 'logo'}
+                          className="px-4 py-2 border border-[#16a34a] text-[#16a34a] rounded-[4px] text-[13px] font-semibold hover:bg-[#16a34a] hover:text-white inline-flex items-center gap-1.5"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          {uploadingKey === 'logo' ? 'Uploading...' : 'Upload Logo'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="border border-[#dfe6ee] rounded-[4px] p-4 flex items-center gap-4">
+                      <div className="w-20 h-20 rounded-[4px] bg-[#f3f5f7] border border-[#dfe6ee] overflow-hidden flex items-center justify-center shrink-0">
+                        {upiQrDataUrl ? (
+                          <img src={upiQrDataUrl} alt="Official UPI QR" className="w-full h-full object-contain" />
+                        ) : (
+                          <span className="text-[10px] font-bold text-[#6b7280] text-center px-1">NO QR YET</span>
+                        )}
+                      </div>
+                      <div className="space-y-2">
+                        <div className="text-[14px] font-bold text-black">
+                          Official HDFC UPI QR ({GHHF_INFO.bank.upiId})
+                        </div>
+                        <p className="text-[12px] text-[#949494]">
+                          Auto-compressed (max 480px). Shown directly on the Donate page.
+                        </p>
+                        <input
+                          ref={qrInputRef}
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp"
+                          className="hidden"
+                          onChange={(e) => handleMediaUpload('upi_qr', e.target.files?.[0])}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => qrInputRef.current?.click()}
+                          disabled={uploadingKey === 'upi_qr'}
+                          className="px-4 py-2 border border-[#16a34a] text-[#16a34a] rounded-[4px] text-[13px] font-semibold hover:bg-[#16a34a] hover:text-white inline-flex items-center gap-1.5"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          {uploadingKey === 'upi_qr' ? 'Uploading...' : 'Upload UPI QR'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </section>
     </PageShell>
   );
 }

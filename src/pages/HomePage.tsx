@@ -15,14 +15,15 @@ import { UpiQrDisplay } from '../components/BrandMark';
 import { useSite } from '../context/SiteContext';
 import { GHHF_INFO, PHOTOS, formatINR } from '../lib/siteData';
 
-const HERO_SLIDES = [
+const HERO_SLIDES: { image: string; alt: string; fitClass?: string }[] = [
   {
     image: PHOTOS.heroEducation,
     alt: 'Smiling Indian schoolchildren studying together with open notebooks in sunlight',
   },
   {
-    image: PHOTOS.heroCommunity,
-    alt: 'Volunteers sharing nutritious food grain packs with local families',
+    image: '/assets/aistudio/unnamed_add58fad.jpg',
+    alt: 'Glorious Human Help Foundation official circular logo',
+    fitClass: 'object-contain object-center md:object-right bg-white p-10 md:p-20',
   },
   {
     image: PHOTOS.heroHealthcare,
@@ -185,7 +186,9 @@ export function HomePage() {
             src={slide.image}
             alt={slide.alt}
             referrerPolicy="no-referrer"
-            className={`absolute inset-0 w-full h-full object-cover object-center transition-opacity duration-700 ${
+            className={`absolute inset-0 w-full h-full ${
+              slide.fitClass || 'object-cover object-center'
+            } transition-opacity duration-700 ${
               i === slideIdx ? 'opacity-100' : 'opacity-0 pointer-events-none'
             }`}
           />

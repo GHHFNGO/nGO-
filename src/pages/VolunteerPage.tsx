@@ -1,9 +1,8 @@
 import { FormEvent, useState } from 'react';
 import { Calendar, CheckCircle2, HeartHandshake, Sparkles, Users } from 'lucide-react';
-import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
 import { InnerPageBanner, PageShell } from '../components/PageShell';
 import { useSite } from '../context/SiteContext';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { api } from '../lib/api';
 import { PHOTOS, VOLUNTEER_INTERESTS, VolunteerInterest } from '../lib/siteData';
 
 const BENEFITS = [
@@ -65,18 +64,14 @@ export function VolunteerPage() {
 
     setSubmitting(true);
     try {
-      const payload: Record<string, unknown> = {
+      await api.submitVolunteer({
         name: nameClean,
         mobile: mobileClean,
         email: emailClean,
         city: cityClean,
+        profession: profClean || undefined,
         interest,
-        status: 'new',
-        createdAt: serverTimestamp(),
-      };
-      if (profClean) payload.profession = profClean.slice(0, 120);
-
-      await addDoc(collection(db, 'volunteers'), payload);
+      });
       setSubmitted(true);
       setName('');
       setMobile('');
@@ -85,8 +80,11 @@ export function VolunteerPage() {
       setProfession('');
       showToast('Thank you! Your volunteer registration has been received.');
     } catch (err) {
-      setErrorMsg('Could not submit registration right now. Please try again.');
-      handleFirestoreError(err, OperationType.CREATE, 'volunteers');
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Could not submit registration right now. Please try again.'
+      );
     } finally {
       setSubmitting(false);
     }

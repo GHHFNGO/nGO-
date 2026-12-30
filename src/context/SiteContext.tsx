@@ -1,16 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { onAuthStateChanged, User } from 'firebase/auth';
-import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  orderBy,
-  query,
-  where,
-} from 'firebase/firestore';
-import { ADMIN_PRIMARY_EMAIL, auth, db } from '../lib/firebase';
+import { api } from '../lib/api';
 import {
   DEFAULT_COUNTERS,
   DEFAULT_GALLERY,
@@ -37,9 +26,13 @@ export interface PageContentData {
 }
 
 interface SiteContextValue {
-  user: User | null;
+  dbConfigured: boolean;
+  dbConnected: boolean;
   authReady: boolean;
   isAdmin: boolean;
+  adminEmail: string;
+  needsAdminSetup: boolean;
+  refreshAdminStatus: () => Promise<void>;
   settings: SiteSettingsState;
   logoDataUrl: string | null;
   upiQrDataUrl: string | null;
@@ -56,9 +49,12 @@ interface SiteContextValue {
 const SiteContext = createContext<SiteContextValue | null>(null);
 
 export function SiteProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<User | null>(null);
+  const [dbConfigured, setDbConfigured] = useState(false);
+  const [dbConnected, setDbConnected] = useState(false);
   const [authReady, setAuthReady] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [adminEmail, setAdminEmail] = useState('ghhffoundation@gmail.com');
+  const [needsAdminSetup, setNeedsAdminSetup] = useState(false);
 
   const [settings, setSettings] = useState<SiteSettingsState>(DEFAULT_COUNTERS);
   const [logoDataUrl, setLogoDataUrl] = useState<string | null>(null);
@@ -77,120 +73,36 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
     }, 3800);
   }, []);
 
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, (nextUser) => {
-      setUser(nextUser);
-      const isSingleAdmin = Boolean(
-        nextUser &&
-          nextUser.emailVerified &&
-          nextUser.email?.toLowerCase() === ADMIN_PRIMARY_EMAIL.toLowerCase()
-      );
-      setIsAdmin(isSingleAdmin);
+  const refreshAdminStatus = useCallback(async () => {
+    try {
+      const status = await api.getAdminStatus();
+      setDbConfigured(Boolean(status.configured));
+      setDbConnected(Boolean(status.dbConnected));
+      setNeedsAdminSetup(Boolean(status.needsSetup));
+      setIsAdmin(Boolean(status.authenticated));
+      if (status.adminEmail) setAdminEmail(status.adminEmail);
+    } catch {
+      setIsAdmin(false);
+    } finally {
       setAuthReady(true);
-    });
-    return unsub;
+    }
   }, []);
 
   const refreshPublicData = useCallback(async () => {
     try {
-      const [settingsSnap, logoSnap, qrSnap, newsSnap, projectsSnap, gallerySnap, pageSnap] =
-        await Promise.allSettled([
-          getDoc(doc(db, 'settings', 'site')),
-          getDoc(doc(db, 'mediaAssets', 'logo')),
-          getDoc(doc(db, 'mediaAssets', 'upi_qr')),
-          getDocs(query(collection(db, 'news'), where('isPublished', '==', true), limit(25))),
-          getDocs(query(collection(db, 'projects'), orderBy('order', 'asc'), limit(25))),
-          getDocs(query(collection(db, 'gallery'), limit(40))),
-          getDocs(query(collection(db, 'pageContent'), limit(10))),
-        ]);
+      const data = await api.getPublicBootstrap();
+      setDbConfigured(Boolean(data.configured));
+      setDbConnected(Boolean(data.dbConnected));
 
-      if (settingsSnap.status === 'fulfilled' && settingsSnap.value.exists()) {
-        const d = settingsSnap.value.data();
-        setSettings({
-          livesTouched: String(d.livesTouched || '[ADD NUMBER]'),
-          familiesSupported: String(d.familiesSupported || '[ADD NUMBER]'),
-          volunteersConnected: String(d.volunteersConnected || '[ADD NUMBER]'),
-          socialInitiatives: String(d.socialInitiatives || '[ADD NUMBER]'),
-          youtubeVideoId: String(d.youtubeVideoId || ''),
-        });
-      }
-
-      if (logoSnap.status === 'fulfilled' && logoSnap.value.exists()) {
-        const d = logoSnap.value.data();
-        if (typeof d.dataUrl === 'string' && d.dataUrl.startsWith('data:image/')) {
-          setLogoDataUrl(d.dataUrl);
-        }
-      }
-
-      if (qrSnap.status === 'fulfilled' && qrSnap.value.exists()) {
-        const d = qrSnap.value.data();
-        if (typeof d.dataUrl === 'string' && d.dataUrl.startsWith('data:image/')) {
-          setUpiQrDataUrl(d.dataUrl);
-        }
-      }
-
-      if (newsSnap.status === 'fulfilled' && !newsSnap.value.empty) {
-        const loaded: NewsItemData[] = newsSnap.value.docs.map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            id: docSnap.id,
-            title: String(d.title || ''),
-            date: String(d.date || ''),
-            category: d.category === 'event' || d.category === 'update' ? d.category : 'news',
-            summary: typeof d.summary === 'string' ? d.summary : '',
-            isPublished: Boolean(d.isPublished),
-          };
-        });
-        if (loaded.length > 0) setNews(loaded);
-      }
-
-      if (projectsSnap.status === 'fulfilled' && !projectsSnap.value.empty) {
-        const loaded: ProjectItemData[] = projectsSnap.value.docs.map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            id: docSnap.id,
-            slug: String(d.slug || docSnap.id),
-            title: String(d.title || ''),
-            summary: String(d.summary || ''),
-            description: typeof d.description === 'string' ? d.description : '',
-            location: typeof d.location === 'string' ? d.location : '',
-            launchYear: typeof d.launchYear === 'string' ? d.launchYear : '',
-            featured: Boolean(d.featured),
-            order: typeof d.order === 'number' ? d.order : 10,
-            imageUrl: typeof d.imageUrl === 'string' ? d.imageUrl : '',
-          };
-        });
-        if (loaded.length > 0) setProjects(loaded);
-      }
-
-      if (gallerySnap.status === 'fulfilled' && !gallerySnap.value.empty) {
-        const loaded: GalleryItemData[] = gallerySnap.value.docs.map((docSnap) => {
-          const d = docSnap.data();
-          return {
-            id: docSnap.id,
-            title: String(d.title || ''),
-            mediaType: d.mediaType === 'video' ? 'video' : 'photo',
-            category: String(d.category || 'Community'),
-            mediaUrl: String(d.mediaUrl || ''),
-            caption: typeof d.caption === 'string' ? d.caption : '',
-          };
-        });
-        if (loaded.length > 0) setGallery(loaded);
-      }
-
-      if (pageSnap.status === 'fulfilled' && !pageSnap.value.empty) {
-        const nextMap: Record<string, PageContentData> = {};
-        pageSnap.value.docs.forEach((docSnap) => {
-          const d = docSnap.data();
-          nextMap[docSnap.id] = {
-            slug: String(d.slug || docSnap.id),
-            heading: String(d.heading || ''),
-            subheading: typeof d.subheading === 'string' ? d.subheading : '',
-            body: typeof d.body === 'string' ? d.body : '',
-          };
-        });
-        setPageContent(nextMap);
-      }
+      if (data.settings) setSettings(data.settings);
+      if (data.logoDataUrl) setLogoDataUrl(data.logoDataUrl);
+      if (data.upiQrDataUrl) setUpiQrDataUrl(data.upiQrDataUrl);
+      if (Array.isArray(data.news) && data.news.length > 0) setNews(data.news);
+      if (Array.isArray(data.projects) && data.projects.length > 0) setProjects(data.projects);
+      if (Array.isArray(data.gallery) && data.gallery.length > 0) setGallery(data.gallery);
+      if (data.pageContent) setPageContent(data.pageContent);
+    } catch {
+      // Keep built-in defaults gracefully when MySQL isn't connected yet
     } finally {
       setPublicLoaded(true);
     }
@@ -198,14 +110,19 @@ export function SiteProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     refreshPublicData();
-  }, [refreshPublicData]);
+    refreshAdminStatus();
+  }, [refreshPublicData, refreshAdminStatus]);
 
   return (
     <SiteContext.Provider
       value={{
-        user,
+        dbConfigured,
+        dbConnected,
         authReady,
         isAdmin,
+        adminEmail,
+        needsAdminSetup,
+        refreshAdminStatus,
         settings,
         logoDataUrl,
         upiQrDataUrl,

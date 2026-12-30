@@ -1,9 +1,8 @@
 import { FormEvent, useState } from 'react';
 import { Download, FileSearch, ShieldAlert } from 'lucide-react';
-import { doc, getDoc } from 'firebase/firestore';
 import { InnerPageBanner, PageShell } from '../components/PageShell';
 import { useSite } from '../context/SiteContext';
-import { db } from '../lib/firebase';
+import { api } from '../lib/api';
 import { downloadSampleCertificatePdf, downloadSampleReceiptPdf } from '../lib/pdf';
 import { GHHF_INFO, PHOTOS, formatINR } from '../lib/siteData';
 
@@ -38,29 +37,19 @@ export function DonorDashboardPage() {
 
     setLoading(true);
     try {
-      const snap = await getDoc(doc(db, 'receiptLookups', code));
-      if (!snap.exists()) {
+      const data = await api.lookupReceipt(code);
+      setResult(data);
+    } catch (err) {
+      const status = (err as { status?: number })?.status;
+      if (status === 404) {
         setNotFound(true);
       } else {
-        const d = snap.data();
-        const createdDate = d.createdAt?.toDate
-          ? d.createdAt.toDate().toLocaleDateString('en-IN', {
-              day: '2-digit',
-              month: 'short',
-              year: 'numeric',
-            })
-          : 'Recorded';
-        setResult({
-          receiptNo: String(d.receiptNo || code),
-          donorFirstName: String(d.donorFirstName || 'Donor'),
-          purpose: String(d.purpose || 'General Fund'),
-          amount: Number(d.amount || 0),
-          status: String(d.status || 'pending_verification'),
-          dateLabel: createdDate,
-        });
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : 'Unable to look up receipt right now. Please try again.'
+        );
       }
-    } catch {
-      setErrorMsg('Unable to look up receipt right now. Please try again.');
     } finally {
       setLoading(false);
     }

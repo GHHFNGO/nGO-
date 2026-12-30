@@ -1,9 +1,8 @@
 import { FormEvent, useState } from 'react';
 import { CheckCircle2, Globe, Mail, MapPin, Phone } from 'lucide-react';
-import { addDoc, collection, serverTimestamp } from 'firebase/firestore';
 import { InnerPageBanner, PageShell } from '../components/PageShell';
 import { useSite } from '../context/SiteContext';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { api } from '../lib/api';
 import { GHHF_INFO, PHOTOS } from '../lib/siteData';
 
 export function ContactPage() {
@@ -50,14 +49,12 @@ export function ContactPage() {
 
     setSubmitting(true);
     try {
-      await addDoc(collection(db, 'enquiries'), {
+      await api.submitEnquiry({
         name: n,
         mobile: m,
         email: em,
         subject: s,
         message: msg,
-        status: 'new',
-        createdAt: serverTimestamp(),
       });
       setSent(true);
       setName('');
@@ -67,8 +64,11 @@ export function ContactPage() {
       setMessage('');
       showToast('Enquiry submitted! Our team will get back to you.');
     } catch (err) {
-      setErrorMsg('Could not submit your enquiry right now. Please try again.');
-      handleFirestoreError(err, OperationType.CREATE, 'enquiries');
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Could not submit your enquiry right now. Please try again.'
+      );
     } finally {
       setSubmitting(false);
     }

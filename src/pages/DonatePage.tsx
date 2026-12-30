@@ -10,11 +10,10 @@ import {
   Landmark,
   Smartphone,
 } from 'lucide-react';
-import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
 import { InnerPageBanner, PageShell } from '../components/PageShell';
 import { UpiQrDisplay } from '../components/BrandMark';
 import { useSite } from '../context/SiteContext';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { api } from '../lib/api';
 import { downloadSampleCertificatePdf, downloadSampleReceiptPdf } from '../lib/pdf';
 import {
   DONATION_PURPOSES,
@@ -22,7 +21,6 @@ import {
   GHHF_INFO,
   PHOTOS,
   formatINR,
-  generateReceiptNumber,
 } from '../lib/siteData';
 
 type PaymentMethod = 'upi' | 'card_handoff' | 'netbanking_handoff';
@@ -121,60 +119,33 @@ export function DonatePage() {
     }
 
     setSubmitting(true);
-    const receiptNo = generateReceiptNumber();
-    const donationId = receiptNo;
-    const firstName = nameClean.split(/\s+/)[0].slice(0, 60) || 'Donor';
-
     try {
-      const batch = writeBatch(db);
-      const donationPayload: Record<string, unknown> = {
-        receiptNo,
+      const saved = await api.submitDonation({
         donorName: nameClean,
         mobile: mobileClean,
         email: emailClean,
         amount: finalAmount,
         purpose,
         paymentMethod,
-        status: 'pending_verification',
-        isSample: true,
-        createdAt: serverTimestamp(),
-      };
-      if (utrClean) {
-        donationPayload.utrReference = utrClean.slice(0, 64);
-      }
-
-      batch.set(doc(db, 'donations', donationId), donationPayload);
-      batch.set(doc(db, 'receiptLookups', receiptNo), {
-        receiptNo,
-        donorFirstName: firstName,
-        purpose,
-        amount: finalAmount,
-        status: 'pending_verification',
-        isSample: true,
-        createdAt: serverTimestamp(),
-      });
-
-      await batch.commit();
-
-      const dateLabel = new Date().toLocaleDateString('en-IN', {
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric',
+        utrReference: utrClean || undefined,
       });
 
       setConfirmation({
-        receiptNo,
-        donorName: nameClean,
-        purpose,
-        amount: finalAmount,
-        dateLabel,
-        status: 'pending_verification',
+        receiptNo: saved.receiptNo,
+        donorName: saved.donorName,
+        purpose: saved.purpose,
+        amount: saved.amount,
+        dateLabel: saved.dateLabel,
+        status: saved.status,
         paymentMethod,
       });
       showToast('Donation pledge recorded as Pending Verification.');
     } catch (err) {
-      setErrorMsg('Could not submit donation pledge right now. Please try again.');
-      handleFirestoreError(err, OperationType.CREATE, `donations/${donationId}`);
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Could not submit donation pledge right now. Please try again.'
+      );
     } finally {
       setSubmitting(false);
     }
