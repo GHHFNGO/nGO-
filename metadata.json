@@ -1,0 +1,6 @@
+{
+  "name": "Glorious Human Help Foundation (GHHF)",
+  "description": "Multi-page NGO website for Glorious Human Help Foundation — Serving Humanity, Spreading Hope. Includes donation details, causes, gallery, transparency reports, volunteer registration, receipt lookup, and an authenticated Admin Portal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

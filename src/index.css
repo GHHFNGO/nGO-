@@ -1,0 +1,171 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Poppins", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --color-brand: #16a34a;
+  --color-brand-hover: #15803d;
+  --color-brand-soft: #ecfdf3;
+  --color-brand-counter: #22c55e;
+  --color-surface-light: #f3f5f7;
+  --color-ink-muted: #949494;
+  --color-border-card: #dfe6ee;
+  --color-border-footer: #e4ebf0;
+  --color-social: #d0d7dd;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family: "Poppins", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  }
+
+  body {
+    background-color: #ffffff;
+    color: #949494;
+    font-family: "Poppins", ui-sans-serif, system-ui, -apple-system, sans-serif;
+    font-size: 14px;
+    line-height: 26px;
+    font-weight: 400;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    color: #000000;
+    text-wrap: balance;
+  }
+}
+
+.ghhf-container {
+  width: 100%;
+  max-width: 1140px;
+  margin-left: auto;
+  margin-right: auto;
+  padding-left: 20px;
+  padding-right: 20px;
+}
+
+/* Hope NGO Design System Buttons */
+.btn-default {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background-color: #ffffff;
+  color: #000000;
+  border-radius: 4px;
+  padding: 19px 38px;
+  font-size: 16px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: -0.5px;
+  box-shadow: 1px 2px 3px rgba(0, 0, 0, 0.06);
+  transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1), color 180ms cubic-bezier(0.16, 1, 0.3, 1), transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.btn-default:hover {
+  background-color: #16a34a;
+  color: #ffffff;
+}
+
+.btn-success {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background-color: #16a34a;
+  color: #ffffff;
+  border-radius: 4px;
+  padding: 19px 35px;
+  font-size: 16px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: -0.5px;
+  box-shadow: 1px 2px 3px rgba(0, 0, 0, 0.06);
+  transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1), transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.btn-success:hover {
+  background-color: #15803d;
+}
+
+.btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background-color: #000000;
+  color: #ffffff;
+  border-radius: 4px;
+  padding: 19px 35px;
+  font-size: 16px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: -0.5px;
+  box-shadow: 1px 2px 3px rgba(0, 0, 0, 0.06);
+  transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1), transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.btn-primary:hover {
+  background-color: #16a34a;
+}
+
+.btn-default:disabled,
+.btn-success:disabled,
+.btn-primary:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.btn-default:focus-visible,
+.btn-success:focus-visible,
+.btn-primary:focus-visible {
+  outline: 2px solid #16a34a;
+  outline-offset: 2px;
+}
+
+/* Marquee Ticker Animation */
+@keyframes ghhf-ticker {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.ghhf-ticker-track {
+  display: flex;
+  width: max-content;
+  animation: ghhf-ticker 38s linear infinite;
+}
+
+.ghhf-ticker-wrapper:hover .ghhf-ticker-track,
+.ghhf-ticker-wrapper:focus-within .ghhf-ticker-track {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  .ghhf-ticker-track {
+    animation: none;
+  }
+  * {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}
+
+/* Subtle Dotted World Map Pattern for Volunteer Banner */
+.ghhf-world-dots {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.28) 1.5px, transparent 1.5px);
+  background-size: 18px 18px;
+}
